@@ -1,9 +1,11 @@
 import { NextRequest, NextResponse } from 'next/server';
 
 interface RunRequestBody {
+  nodeIndex?: number;
   url?: string;
   nodeUrl?: string;
   index?: number;
+  payload?: Record<string, unknown>;
 }
 
 interface InstaBoxProcessResponse {
@@ -25,6 +27,7 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
     const rawTarget =
       body.url ||
       body.nodeUrl ||
+      (typeof body.nodeIndex === 'number' ? apiUrls[body.nodeIndex - 1] : undefined) ||
       (typeof body.index === 'number' ? apiUrls[body.index] : undefined);
 
     const targetUrl = rawTarget?.trim().split('|')[0]?.replace(/\/+$/, '');
@@ -43,7 +46,7 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
         'Content-Type': 'application/json',
         'x-instabox-secret': secret,
       },
-      body: JSON.stringify({ ping: true, source: 'vercel-dashboard' }),
+      body: JSON.stringify(body.payload ?? { ping: true, source: 'vercel-dashboard' }),
       cache: 'no-store',
     });
 
