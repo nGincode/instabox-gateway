@@ -36,8 +36,27 @@ export interface NodeHealthStatus {
   terminalUrl: string;
   online: boolean;
   uptimeSeconds: number;
+  uptimeFormatted: string;
+  remainingSessionMinutes: number;
+  lastHitAt: number | null;
+  lastHitMinutesAgo: number | null;
   latencyMs: number;
+  speedRating: 'Cepat' | 'Normal' | 'Cold-Wake' | 'Offline';
   error?: string;
+}
+
+export function formatUptime(seconds: number): string {
+  if (seconds <= 0) return '0 jam 0 mnt';
+  const hours = Math.floor(seconds / 3600);
+  const minutes = Math.floor((seconds % 3600) / 60);
+  return `${hours} jam ${minutes} mnt`;
+}
+
+function classifyLatency(online: boolean, latencyMs: number): NodeHealthStatus['speedRating'] {
+  if (!online) return 'Offline';
+  if (latencyMs < 400) return 'Cepat';
+  if (latencyMs < 1500) return 'Normal';
+  return 'Cold-Wake';
 }
 
 export function getConfiguredNodes(): NodeConfig[] {
@@ -230,6 +249,7 @@ export async function dispatchToInstaBox<T = unknown>(
 
 export async function checkAllNodesHealth(): Promise<NodeHealthStatus[]> {
   const nodes = getConfiguredNodes();
+  const now = Date.now();
 
   return Promise.all(
     nodes.map(async (item, idx): Promise<NodeHealthStatus> => {
@@ -239,23 +259,48 @@ export async function checkAllNodesHealth(): Promise<NodeHealthStatus[]> {
           cache: 'no-store',
           signal: AbortSignal.timeout(6000),
         });
-        const data = (await res.json()) as { status?: string; uptime?: number };
+        const latencyMs = Date.now() - start;
+        const data = (await res.json()) as {
+          status?: string;
+          uptime?: number;
+          lastHitAt?: number;
+        };
+
+        const uptimeSeconds = data.uptime ?? 0;
+        const lastHitAt = typeof data.lastHitAt === 'number' ? data.lastHitAt : null;
+        const lastHitMinutesAgo =
+          lastHitAt !== null ? Math.max(0, Math.floor((now - lastHitAt) / 60000)) : null;
+
+        // Batas sesi InstaBox 8 jam = 480 menit
+        const remainingSessionMinutes = Math.max(0, 480 - Math.floor(uptimeSeconds / 60));
+
         return {
           node: idx + 1,
           url: item.apiUrl,
           terminalUrl: item.terminalUrl,
           online: res.ok,
-          uptimeSeconds: data.uptime ?? 0,
-          latencyMs: Date.now() - start,
+          uptimeSeconds,
+          uptimeFormatted: formatUptime(uptimeSeconds),
+          remainingSessionMinutes,
+          lastHitAt,
+          lastHitMinutesAgo,
+          latencyMs,
+          speedRating: classifyLatency(res.ok, latencyMs),
         };
       } catch (err) {
+        const latencyMs = Date.now() - start;
         return {
           node: idx + 1,
           url: item.apiUrl,
           terminalUrl: item.terminalUrl,
           online: false,
           uptimeSeconds: 0,
-          latencyMs: Date.now() - start,
+          uptimeFormatted: '0 jam 0 mnt',
+          remainingSessionMinutes: 0,
+          lastHitAt: null,
+          lastHitMinutesAgo: null,
+          latencyMs,
+          speedRating: 'Offline',
           error: err instanceof Error ? err.message : 'Unreachable',
         };
       }

@@ -1,71 +1,217 @@
 'use client';
 
 import React, { useState } from 'react';
+import { useRouter } from 'next/navigation';
 import type { NodeHealthStatus } from '@/lib/instabox';
 
 export function NodeTable({ initialNodes }: { initialNodes: NodeHealthStatus[] }): React.JSX.Element {
+  const router = useRouter();
+  const [nodes, setNodes] = useState<NodeHealthStatus[]>(initialNodes);
   const [activeTerminal, setActiveTerminal] = useState<NodeHealthStatus | null>(null);
-  const [wakingNode, setWakingNode] = useState<number | null>(null);
+  const [busyNode, setBusyNode] = useState<number | null>(null);
+  const [refreshing, setRefreshing] = useState(false);
+
+  async function refreshStatus(): Promise<void> {
+    setRefreshing(true);
+    try {
+      const res = await fetch('/api/status', { cache: 'no-store' });
+      if (res.ok) {
+        const json = (await res.json()) as { nodes: NodeHealthStatus[] };
+        setNodes(json.nodes);
+      }
+    } finally {
+      setRefreshing(false);
+    }
+  }
+
+  async function handlePingHit(node: NodeHealthStatus): Promise<void> {
+    setBusyNode(node.node);
+    try {
+      await fetch('/api/run', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ nodeIndex: node.node, payload: { action: 'manual-hit' } }),
+      });
+      await refreshStatus();
+    } finally {
+      setBusyNode(null);
+    }
+  }
 
   async function handleOpenTerminal(node: NodeHealthStatus): Promise<void> {
-    setWakingNode(node.node);
+    setBusyNode(node.node);
     try {
       await fetch('/api/run', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ nodeIndex: node.node, payload: { action: 'wakeup-ssh' } }),
       });
+      await refreshStatus();
     } finally {
-      setWakingNode(null);
+      setBusyNode(null);
       setActiveTerminal(node);
     }
   }
 
+  async function handleLogout(): Promise<void> {
+    await fetch('/api/auth/logout', { method: 'POST' });
+    router.push('/login');
+    router.refresh();
+  }
+
   return (
     <>
-      <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.9rem' }}>
-        <thead>
-          <tr style={{ borderBottom: '1px solid #27272a', textAlign: 'left' }}>
-            <th style={{ padding: '0.75rem' }}>Node</th>
-            <th style={{ padding: '0.75rem' }}>API URL</th>
-            <th style={{ padding: '0.75rem' }}>Status</th>
-            <th style={{ padding: '0.75rem' }}>Uptime</th>
-            <th style={{ padding: '0.75rem' }}>Latency</th>
-            <th style={{ padding: '0.75rem' }}>Web SSH</th>
-          </tr>
-        </thead>
-        <tbody>
-          {initialNodes.map((node) => (
-            <tr key={node.url} style={{ borderBottom: '1px solid #27272a' }}>
-              <td style={{ padding: '0.75rem' }}>#{node.node}</td>
-              <td style={{ padding: '0.75rem', wordBreak: 'break-all' }}>{node.url}</td>
-              <td style={{ padding: '0.75rem', color: node.online ? '#4ade80' : '#f87171' }}>
-                {node.online ? 'ONLINE' : 'OFFLINE'}
-              </td>
-              <td style={{ padding: '0.75rem' }}>{node.uptimeSeconds}s</td>
-              <td style={{ padding: '0.75rem' }}>{node.latencyMs} ms</td>
-              <td style={{ padding: '0.75rem' }}>
-                <button
-                  type="button"
-                  onClick={() => void handleOpenTerminal(node)}
-                  disabled={wakingNode === node.node}
-                  style={{
-                    background: '#2563eb',
-                    color: '#fff',
-                    border: 'none',
-                    borderRadius: '6px',
-                    padding: '0.4rem 0.75rem',
-                    cursor: 'pointer',
-                    fontSize: '0.8rem',
-                  }}
-                >
-                  {wakingNode === node.node ? 'Waking...' : 'Terminal'}
-                </button>
-              </td>
+      <div
+        style={{
+          display: 'flex',
+          justifyContent: 'space-between',
+          alignItems: 'center',
+          marginBottom: '1.25rem',
+          flexWrap: 'wrap',
+          gap: '0.75rem',
+        }}
+      >
+        <p style={{ color: '#a1a1aa', margin: 0 }}>
+          Total Node: <strong>{nodes.length}</strong> | Online:{' '}
+          <strong style={{ color: '#4ade80' }}>{nodes.filter((n) => n.online).length}</strong>
+        </p>
+
+        <div style={{ display: 'flex', gap: '0.5rem' }}>
+          <button
+            type="button"
+            onClick={() => void refreshStatus()}
+            disabled={refreshing}
+            style={{
+              background: '#27272a',
+              color: '#fff',
+              border: '1px solid #3f3f46',
+              borderRadius: '6px',
+              padding: '0.45rem 0.85rem',
+              cursor: 'pointer',
+              fontSize: '0.85rem',
+            }}
+          >
+            {refreshing ? 'Memuat...' : 'Refresh Metrik'}
+          </button>
+          <button
+            type="button"
+            onClick={() => void handleLogout()}
+            style={{
+              background: '#7f1d1d',
+              color: '#fecaca',
+              border: '1px solid #991b1b',
+              borderRadius: '6px',
+              padding: '0.45rem 0.85rem',
+              cursor: 'pointer',
+              fontSize: '0.85rem',
+            }}
+          >
+            Logout
+          </button>
+        </div>
+      </div>
+
+      <div style={{ overflowX: 'auto' }}>
+        <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.88rem' }}>
+          <thead>
+            <tr style={{ borderBottom: '1px solid #27272a', textAlign: 'left', color: '#a1a1aa' }}>
+              <th style={{ padding: '0.75rem' }}>Node</th>
+              <th style={{ padding: '0.75rem' }}>URL</th>
+              <th style={{ padding: '0.75rem' }}>Status</th>
+              <th style={{ padding: '0.75rem' }}>Uptime Server (Sisa Sesi 8j)</th>
+              <th style={{ padding: '0.75rem' }}>Hit Terakhir</th>
+              <th style={{ padding: '0.75rem' }}>Latensi Respons</th>
+              <th style={{ padding: '0.75rem' }}>Aksi</th>
             </tr>
-          ))}
-        </tbody>
-      </table>
+          </thead>
+          <tbody>
+            {nodes.map((node) => (
+              <tr key={node.url} style={{ borderBottom: '1px solid #27272a' }}>
+                <td style={{ padding: '0.75rem', fontWeight: 600 }}>#{node.node}</td>
+                <td style={{ padding: '0.75rem', wordBreak: 'break-all', maxWidth: '240px' }}>
+                  {node.url}
+                </td>
+                <td style={{ padding: '0.75rem', color: node.online ? '#4ade80' : '#f87171', fontWeight: 600 }}>
+                  {node.online ? 'ONLINE' : 'OFFLINE'}
+                </td>
+                <td style={{ padding: '0.75rem' }}>
+                  <div>{node.uptimeFormatted}</div>
+                  {node.online && (
+                    <div style={{ fontSize: '0.75rem', color: '#a1a1aa' }}>
+                      Sisa ±{Math.floor(node.remainingSessionMinutes / 60)}j {node.remainingSessionMinutes % 60}m
+                    </div>
+                  )}
+                </td>
+                <td style={{ padding: '0.75rem' }}>
+                  {node.lastHitMinutesAgo !== null ? (
+                    <span>
+                      <strong>{node.lastHitMinutesAgo}</strong> menit lalu
+                    </span>
+                  ) : (
+                    <span style={{ color: '#71717a' }}>-</span>
+                  )}
+                </td>
+                <td style={{ padding: '0.75rem' }}>
+                  <div>
+                    <strong>{node.latencyMs} ms</strong>
+                  </div>
+                  <div
+                    style={{
+                      fontSize: '0.75rem',
+                      color:
+                        node.speedRating === 'Cepat'
+                          ? '#4ade80'
+                          : node.speedRating === 'Normal'
+                            ? '#facc15'
+                            : node.speedRating === 'Cold-Wake'
+                              ? '#60a5fa'
+                              : '#f87171',
+                    }}
+                  >
+                    {node.speedRating}
+                  </div>
+                </td>
+                <td style={{ padding: '0.75rem' }}>
+                  <div style={{ display: 'flex', gap: '0.4rem' }}>
+                    <button
+                      type="button"
+                      onClick={() => void handlePingHit(node)}
+                      disabled={busyNode === node.node}
+                      style={{
+                        background: '#059669',
+                        color: '#fff',
+                        border: 'none',
+                        borderRadius: '6px',
+                        padding: '0.4rem 0.65rem',
+                        cursor: 'pointer',
+                        fontSize: '0.8rem',
+                      }}
+                    >
+                      {busyNode === node.node ? '...' : 'Hit'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleOpenTerminal(node)}
+                      disabled={busyNode === node.node}
+                      style={{
+                        background: '#2563eb',
+                        color: '#fff',
+                        border: 'none',
+                        borderRadius: '6px',
+                        padding: '0.4rem 0.65rem',
+                        cursor: 'pointer',
+                        fontSize: '0.8rem',
+                      }}
+                    >
+                      Terminal
+                    </button>
+                  </div>
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
 
       {activeTerminal && (
         <div
