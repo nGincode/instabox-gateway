@@ -2,6 +2,11 @@ export interface InstaBoxRequestPayload {
   [key: string]: unknown;
 }
 
+export interface NodeConfig {
+  apiUrl: string;
+  terminalUrl: string;
+}
+
 export interface NodeAttemptLog {
   nodeIndex: number;
   url: string;
@@ -28,18 +33,34 @@ export interface InstaBoxApiResponse<T = unknown> {
 export interface NodeHealthStatus {
   node: number;
   url: string;
+  terminalUrl: string;
   online: boolean;
   uptimeSeconds: number;
   latencyMs: number;
   error?: string;
 }
 
-export function getConfiguredUrls(): string[] {
+export function getConfiguredNodes(): NodeConfig[] {
   const raw = process.env.INSTABOX_URLS ?? '';
   return raw
     .split(',')
-    .map((u) => u.trim().replace(/\/$/, ''))
-    .filter((u) => u.length > 0);
+    .map((entry) => {
+      const trimmed = entry.trim();
+      const mdMatch = trimmed.match(/\((https?:\/\/[^)]+)\)/);
+      const clean = (mdMatch?.[1] ?? trimmed).replace(/\/$/, '');
+
+      const [apiPart, termPart] = clean.split('|');
+      const apiUrl = (apiPart ?? '').trim();
+      const terminalUrl =
+        (termPart ?? '').trim() || apiUrl.replace('://3000-', '://7681-');
+
+      return { apiUrl, terminalUrl };
+    })
+    .filter((n) => n.apiUrl.startsWith('http://') || n.apiUrl.startsWith('https://'));
+}
+
+export function getConfiguredUrls(): string[] {
+  return getConfiguredNodes().map((n) => n.apiUrl);
 }
 
 async function fetchNodeWithWakeup<T>(
@@ -208,20 +229,21 @@ export async function dispatchToInstaBox<T = unknown>(
 }
 
 export async function checkAllNodesHealth(): Promise<NodeHealthStatus[]> {
-  const urls = getConfiguredUrls();
+  const nodes = getConfiguredNodes();
 
   return Promise.all(
-    urls.map(async (url, idx): Promise<NodeHealthStatus> => {
+    nodes.map(async (item, idx): Promise<NodeHealthStatus> => {
       const start = Date.now();
       try {
-        const res = await fetch(`${url}/health`, {
+        const res = await fetch(`${item.apiUrl}/health`, {
           cache: 'no-store',
           signal: AbortSignal.timeout(6000),
         });
         const data = (await res.json()) as { status?: string; uptime?: number };
         return {
           node: idx + 1,
-          url,
+          url: item.apiUrl,
+          terminalUrl: item.terminalUrl,
           online: res.ok,
           uptimeSeconds: data.uptime ?? 0,
           latencyMs: Date.now() - start,
@@ -229,7 +251,8 @@ export async function checkAllNodesHealth(): Promise<NodeHealthStatus[]> {
       } catch (err) {
         return {
           node: idx + 1,
-          url,
+          url: item.apiUrl,
+          terminalUrl: item.terminalUrl,
           online: false,
           uptimeSeconds: 0,
           latencyMs: Date.now() - start,
