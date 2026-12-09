@@ -294,7 +294,7 @@ export function NodeTable({ initialNodes }: { initialNodes: NodeHealthStatus[] }
                     </button>
                     <button
                       type="button"
-                      onClick={() => void handleInstaboxAction(node, 'resume')}
+                      onClick={() => void handleInstaboxAction(node, 'wake')}
                       disabled={busyNode === node.node}
                       style={{ background: '#16a34a', color: '#fff', border: 'none', borderRadius: '6px', padding: '0.4rem 0.65rem', cursor: 'pointer', fontSize: '0.8rem' }}
                     >
