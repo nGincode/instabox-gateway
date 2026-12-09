@@ -10,6 +10,7 @@ export function NodeTable({ initialNodes }: { initialNodes: NodeHealthStatus[] }
   const [activeTerminal, setActiveTerminal] = useState<NodeHealthStatus | null>(null);
   const [busyNode, setBusyNode] = useState<number | null>(null);
   const [refreshing, setRefreshing] = useState(false);
+  const [notice, setNotice] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
   async function refreshStatus(): Promise<void> {
     setRefreshing(true);
@@ -18,6 +19,9 @@ export function NodeTable({ initialNodes }: { initialNodes: NodeHealthStatus[] }
       if (res.ok) {
         const json = (await res.json()) as { nodes: NodeHealthStatus[] };
         setNodes(json.nodes);
+      } else {
+        const err = (await res.json().catch(() => ({}))) as { error?: string };
+        setNotice({ type: 'err', text: err.error || `Gagal refresh status (HTTP ${res.status})` });
       }
     } finally {
       setRefreshing(false);
@@ -26,13 +30,42 @@ export function NodeTable({ initialNodes }: { initialNodes: NodeHealthStatus[] }
 
   async function handlePingHit(node: NodeHealthStatus): Promise<void> {
     setBusyNode(node.node);
+    setNotice(null);
     try {
-      await fetch('/api/run', {
+      const res = await fetch('/api/run', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ nodeIndex: node.node, payload: { action: 'manual-hit' } }),
       });
+      const data = (await res.json().catch(() => ({}))) as {
+        success?: boolean;
+        error?: string;
+        message?: string;
+        lastHitAt?: number;
+      };
+
+      if (!res.ok || data.success === false) {
+        setNotice({ type: 'err', text: `Node #${node.node} gagal di-hit: ${data.error || `HTTP ${res.status}`}` });
+        return;
+      }
+
+      // Update lokal langsung biar "Hit Terakhir" berubah tanpa tunggu health poll.
+      if (typeof data.lastHitAt === 'number') {
+        const hitAt = data.lastHitAt;
+        setNodes((prev) =>
+          prev.map((n) =>
+            n.node === node.node
+              ? { ...n, lastHitAt: hitAt, lastHitMinutesAgo: Math.max(0, Math.floor((Date.now() - hitAt) / 60000)) }
+              : n
+          )
+        );
+      }
+
+      setNotice({ type: 'ok', text: `Node #${node.node} berhasil di-hit.${data.message ? ` ${data.message}` : ''}` });
       await refreshStatus();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Network error';
+      setNotice({ type: 'err', text: `Node #${node.node} gagal di-hit: ${msg}` });
     } finally {
       setBusyNode(null);
     }
@@ -110,6 +143,22 @@ export function NodeTable({ initialNodes }: { initialNodes: NodeHealthStatus[] }
           </button>
         </div>
       </div>
+
+      {notice && (
+        <div
+          style={{
+            marginBottom: '1rem',
+            padding: '0.6rem 0.85rem',
+            borderRadius: '6px',
+            border: `1px solid ${notice.type === 'ok' ? '#14532d' : '#7f1d1d'}`,
+            background: notice.type === 'ok' ? '#052e16' : '#450a0a',
+            color: notice.type === 'ok' ? '#86efac' : '#fca5a5',
+            fontSize: '0.85rem',
+          }}
+        >
+          {notice.text}
+        </div>
+      )}
 
       <div style={{ overflowX: 'auto' }}>
         <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.88rem' }}>
