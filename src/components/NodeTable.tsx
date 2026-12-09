@@ -333,9 +333,6 @@ export function NodeTable({ initialNodes }: { initialNodes: NodeHealthStatus[] }
                       Terminal
                     </button>
                   </div>
-                  <div style={{ marginTop: '0.35rem', fontSize: '0.72rem', color: '#a1a1aa' }}>
-                    VM: {machineStates[node.node] || '-'} | ID: {machineIdFromUrl(node.url) || '-'}
-                  </div>
                 </td>
               </tr>
             ))}
