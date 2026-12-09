@@ -116,7 +116,7 @@ export async function runInstaboxAction(opts: {
     return { id: machineId, action: opts.action, ok: false, error: 'INSTABOX_API_KEY / apiKey target tidak ditemukan' };
   }
 
-  const headers = { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' };
+  const headers: Record<string, string> = { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' };
   const base = `${apiUrl}/v1/machines/${encodeURIComponent(machineId)}`;
 
   try {
@@ -136,7 +136,8 @@ export async function runInstaboxAction(opts: {
 
     if (!endpoint) return { id: machineId, action: opts.action, ok: false, error: 'action tidak didukung' };
 
-    const r = await fetch(endpoint, { method: 'POST', headers, cache: 'no-store' });
+    const idempotencyKey = `gw-${opts.action}-${machineId}-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`.slice(0, 200);
+    const r = await fetch(endpoint, { method: 'POST', headers: { ...headers, 'Idempotency-Key': idempotencyKey }, cache: 'no-store' });
     const j = await r.json().catch(() => ({} as any));
     if (!r.ok) {
       return {

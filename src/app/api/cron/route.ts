@@ -49,13 +49,14 @@ async function wakeInstaboxMachines(): Promise<Array<{ id: string; action: strin
 
         const state = machine?.state as string | undefined;
         if (state === 'running') return { id, action: 'none', ok: true, status: 200, state };
+        const idem = (action: string) => ({ ...headers, 'Idempotency-Key': `gw-cron-${action}-${id}-${Date.now()}-${Math.random().toString(36).slice(2,8)}`.slice(0,200) });
         if (state === 'suspended') {
-          const r = await fetch(`${base}/v1/machines/${encodeURIComponent(id)}/resume`, { method: 'POST', headers, cache: 'no-store' });
+          const r = await fetch(`${base}/v1/machines/${encodeURIComponent(id)}/resume`, { method: 'POST', headers: idem('resume'), cache: 'no-store' });
           const j = await r.json().catch(() => ({} as any));
           return { id, action: 'resume', ok: r.ok, status: r.status, state: j?.state || state, error: r.ok ? undefined : (j?.error?.message || j?.message) };
         }
         if (state === 'stopped') {
-          const r = await fetch(`${base}/v1/machines/${encodeURIComponent(id)}/start`, { method: 'POST', headers, cache: 'no-store' });
+          const r = await fetch(`${base}/v1/machines/${encodeURIComponent(id)}/start`, { method: 'POST', headers: idem('start'), cache: 'no-store' });
           const j = await r.json().catch(() => ({} as any));
           return { id, action: 'start', ok: r.ok, status: r.status, state: j?.state || state, error: r.ok ? undefined : (j?.error?.message || j?.message) };
         }
