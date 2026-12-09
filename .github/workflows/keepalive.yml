@@ -1,0 +1,139 @@
+name: KeepAlive InstaBox
+
+on:
+  schedule:
+    # Setiap 30 menit (UTC). GitHub cron bisa delay beberapa menit.
+    - cron: "*/30 * * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: keepalive-instabox
+  cancel-in-progress: false
+
+jobs:
+  keepalive:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Hit gateway cron (warm all nodes via Vercel)
+        env:
+          CRON_URL: ${{ secrets.CRON_URL }}
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
+        run: |
+          set -euo pipefail
+          if [ -z "${CRON_URL:-}" ]; then
+            echo "CRON_URL secret not set, skip gateway hit"
+            exit 0
+          fi
+          if [ -n "${CRON_SECRET:-}" ]; then
+            AUTH=(-H "Authorization: Bearer ${CRON_SECRET}")
+          else
+            AUTH=()
+          fi
+          echo "Hitting gateway cron..."
+          curl -sS -m 30 -X POST "${CRON_URL}" "${AUTH[@]}" -H "Content-Type: application/json" -d '{"source":"github-actions"}' || true
+          echo
+
+      - name: SSH keepalive / restart nodes
+        env:
+          INSTABOX_SSH_TARGETS: ${{ secrets.INSTABOX_SSH_TARGETS }}
+          INSTABOX_SECRET: ${{ secrets.INSTABOX_SECRET }}
+        run: |
+          set -euo pipefail
+          if [ -z "${INSTABOX_SSH_TARGETS:-}" ]; then
+            echo "INSTABOX_SSH_TARGETS secret not set, skip SSH keepalive"
+            exit 0
+          fi
+
+          SECRET="${INSTABOX_SECRET:-ibx_9f4e2a81c7d04b639a1e5f8c2d7b4019e6a3c8d5f1b20748a9c6e3c8d5f1b20748a9c6e3d1b5f08247}"
+
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          cat > ~/.ssh/config <<'CFG'
+          Host ssh.instabox.sh
+            StrictHostKeyChecking accept-new
+            UserKnownHostsFile ~/.ssh/known_hosts
+            ConnectTimeout 15
+            ServerAliveInterval 10
+            ServerAliveCountMax 2
+          CFG
+          chmod 600 ~/.ssh/config
+
+          ok=0
+          fail=0
+          idx=0
+          while IFS= read -r target || [ -n "$target" ]; do
+            target="$(echo "$target" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+            [ -z "$target" ] && continue
+            case "$target" in \#*) continue ;; esac
+            idx=$((idx+1))
+            echo "===== NODE $idx: $target ====="
+
+            # Perintah remote: keepalive jika sehat; kalau mati, start ulang server.js (tanpa bunuh web-ssh).
+            remote_cmd=$(cat <<'RCMD'
+          set +e
+          SECRET="$1"
+          # 1) Cek health lokal
+          health=$(curl -sm 5 http://127.0.0.1:3000/health 2>/dev/null)
+          if echo "$health" | grep -q '"status":"ok"'; then
+            # Keepalive: ping process endpoint juga supaya lastHitAt/update activity tercatat
+            curl -sm 8 -X POST http://127.0.0.1:3000/api/process \
+              -H 'Content-Type: application/json' \
+              -H "x-instabox-secret: $SECRET" \
+              -d '{"ping":true,"source":"github-actions-keepalive"}' >/dev/null 2>&1
+            echo "ALIVE $health"
+            exit 0
+          fi
+
+          # 2) API mati -> start ulang (jangan sentuh ttyd/web-ssh)
+          mkdir -p ~/instabox-api ~/.local/bin
+          if [ ! -f ~/instabox-api/server.js ]; then
+            cat > ~/instabox-api/server.js <<'SVR'
+          const express = require('express');
+          const app = express();
+          app.use(express.json());
+          const PORT = Number(process.env.PORT) || 3000;
+          const SECRET = process.env.INSTABOX_SECRET || 'ibx_9f4e2a81c7d04b639a1e5f8c2d7b4019e6a3c8d5f1b20748a9c6e3d1b5f08247';
+          let lastHitAt = Date.now();
+          app.get('/health', (_req, res) => {
+            res.status(200).json({ status: 'ok', uptime: Math.floor(process.uptime()), lastHitAt });
+          });
+          app.post('/api/process', (req, res) => {
+            if (req.headers['x-instabox-secret'] !== SECRET) return res.status(401).json({ error: 'Unauthorized' });
+            lastHitAt = Date.now();
+            res.status(200).json({ success: true, message: 'Request berhasil diproses InstaBox', lastHitAt, data: req.body });
+          });
+          app.listen(PORT, '0.0.0.0', () => console.log('Ready ' + PORT));
+          SVR
+          fi
+
+          # pastikan dependency express ada (sekali)
+          if [ ! -d ~/instabox-api/node_modules/express ]; then
+            (cd ~/instabox-api && npm init -y >/dev/null 2>&1 && npm install --no-audit --no-fund express >/dev/null 2>&1)
+          fi
+
+          nohup env INSTABOX_SECRET="$SECRET" PORT=3000 node --max-old-space-size=64 "$HOME/instabox-api/server.js" >/tmp/instabox-api.log 2>&1 &
+          sleep 2
+          health=$(curl -sm 5 http://127.0.0.1:3000/health 2>/dev/null)
+          if echo "$health" | grep -q '"status":"ok"'; then
+            echo "RESTARTED $health"
+            exit 0
+          fi
+          echo "FAILED"
+          tail -n 30 /tmp/instabox-api.log 2>/dev/null || true
+          exit 1
+          RCMD
+          )
+
+            if ssh -p 2222 "$target" "bash -s -- '$SECRET'" <<< "$remote_cmd" ; then
+              ok=$((ok+1))
+            else
+              echo "SSH/keepalive failed for $target"
+              fail=$((fail+1))
+            fi
+          done <<< "$INSTABOX_SSH_TARGETS"
+
+          echo "===== SUMMARY ====="
+          echo "ok=$ok fail=$fail total=$idx"
+          # Jangan fail job kalau sebagian node mati (mis. kena cap 8 jam) — tujuan keepalive best-effort.
+          exit 0
