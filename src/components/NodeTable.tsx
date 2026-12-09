@@ -167,7 +167,7 @@ export function NodeTable({ initialNodes }: { initialNodes: NodeHealthStatus[] }
               <th style={{ padding: '0.75rem' }}>Node</th>
               <th style={{ padding: '0.75rem' }}>URL</th>
               <th style={{ padding: '0.75rem' }}>Status</th>
-              <th style={{ padding: '0.75rem' }}>Uptime Server (Sisa Sesi 8j)</th>
+              <th style={{ padding: '0.75rem' }}>Uptime Proses (estimasi sisa sesi)</th>
               <th style={{ padding: '0.75rem' }}>Hit Terakhir</th>
               <th style={{ padding: '0.75rem' }}>Latensi Respons</th>
               <th style={{ padding: '0.75rem' }}>Aksi</th>
