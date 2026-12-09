@@ -4,6 +4,17 @@ import React, { useState } from 'react';
 import { useRouter } from 'next/navigation';
 import type { NodeHealthStatus } from '@/lib/instabox';
 
+function machineIdFromUrl(url: string): string | null {
+  try {
+    const host = new URL(url).hostname; // e.g. 3000-agrfi....instabox.tech
+    const m = host.match(/^(?:3000|7681)-([a-z0-9]+)\./i);
+    if (!m?.[1]) return null;
+    return `m_${m[1]}`;
+  } catch {
+    return null;
+  }
+}
+
 export function NodeTable({ initialNodes }: { initialNodes: NodeHealthStatus[] }): React.JSX.Element {
   const router = useRouter();
   const [nodes, setNodes] = useState<NodeHealthStatus[]>(initialNodes);
@@ -11,6 +22,57 @@ export function NodeTable({ initialNodes }: { initialNodes: NodeHealthStatus[] }
   const [busyNode, setBusyNode] = useState<number | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [notice, setNotice] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const [machineStates, setMachineStates] = useState<Record<number, string>>({});
+
+  async function handleInstaboxAction(node: NodeHealthStatus, action: 'status' | 'resume' | 'start' | 'suspend' | 'stop' | 'wake'): Promise<void> {
+    const machineId = machineIdFromUrl(node.url);
+    setBusyNode(node.node);
+    setNotice(null);
+    const call = async (a: 'status' | 'resume' | 'start' | 'suspend' | 'stop') => {
+      const res = await fetch('/api/instabox/control', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: a, nodeIndex: node.node, machineId }),
+      });
+      const data = (await res.json().catch(() => ({}))) as { ok?: boolean; action?: string; state?: string; desiredState?: string; error?: string; id?: string };
+      return { res, data };
+    };
+
+    try {
+      let actualAction: 'status' | 'resume' | 'start' | 'suspend' | 'stop' = action === 'wake' ? 'resume' : action;
+
+      if (action === 'wake') {
+        const st = await call('status');
+        if (st.res.ok && st.data.state) {
+          setMachineStates((prev) => ({ ...prev, [node.node]: st.data.state as string }));
+          const s = String(st.data.state);
+          if (s === 'running') {
+            setNotice({ type: 'ok', text: `Node #${node.node} (${st.data.id || machineId || '-'}) sudah running.` });
+            return;
+          }
+          if (s === 'stopped') actualAction = 'start';
+          else actualAction = 'resume'; // suspended/unknown -> resume
+        }
+      }
+
+      const { res, data } = await call(actualAction);
+      if (!res.ok || data.ok === false) {
+        setNotice({ type: 'err', text: `Node #${node.node} (${machineId || 'unknown'}) ${actualAction} gagal: ${data.error || `HTTP ${res.status}`}` });
+        return;
+      }
+      if (data.state) setMachineStates((prev) => ({ ...prev, [node.node]: data.state as string }));
+      const stateText = data.state ? ` state=${data.state}` : '';
+      setNotice({ type: 'ok', text: `Node #${node.node} (${data.id || machineId || '-'}) ${actualAction} OK.${stateText}` });
+      if (actualAction === 'resume' || actualAction === 'start') {
+        await refreshStatus();
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Network error';
+      setNotice({ type: 'err', text: `Node #${node.node} ${action} gagal: ${msg}` });
+    } finally {
+      setBusyNode(null);
+    }
+  }
 
   async function refreshStatus(): Promise<void> {
     setRefreshing(true);
@@ -221,39 +283,58 @@ export function NodeTable({ initialNodes }: { initialNodes: NodeHealthStatus[] }
                   </div>
                 </td>
                 <td style={{ padding: '0.75rem' }}>
-                  <div style={{ display: 'flex', gap: '0.4rem' }}>
+                  <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap' }}>
                     <button
                       type="button"
                       onClick={() => void handlePingHit(node)}
                       disabled={busyNode === node.node}
-                      style={{
-                        background: '#059669',
-                        color: '#fff',
-                        border: 'none',
-                        borderRadius: '6px',
-                        padding: '0.4rem 0.65rem',
-                        cursor: 'pointer',
-                        fontSize: '0.8rem',
-                      }}
+                      style={{ background: '#059669', color: '#fff', border: 'none', borderRadius: '6px', padding: '0.4rem 0.65rem', cursor: 'pointer', fontSize: '0.8rem' }}
                     >
                       {busyNode === node.node ? '...' : 'Hit'}
                     </button>
                     <button
                       type="button"
+                      onClick={() => void handleInstaboxAction(node, 'resume')}
+                      disabled={busyNode === node.node}
+                      style={{ background: '#16a34a', color: '#fff', border: 'none', borderRadius: '6px', padding: '0.4rem 0.65rem', cursor: 'pointer', fontSize: '0.8rem' }}
+                    >
+                      Hidupkan
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleInstaboxAction(node, 'suspend')}
+                      disabled={busyNode === node.node}
+                      style={{ background: '#ca8a04', color: '#fff', border: 'none', borderRadius: '6px', padding: '0.4rem 0.65rem', cursor: 'pointer', fontSize: '0.8rem' }}
+                    >
+                      Jeda
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleInstaboxAction(node, 'stop')}
+                      disabled={busyNode === node.node}
+                      style={{ background: '#b91c1c', color: '#fff', border: 'none', borderRadius: '6px', padding: '0.4rem 0.65rem', cursor: 'pointer', fontSize: '0.8rem' }}
+                    >
+                      Stop
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleInstaboxAction(node, 'status')}
+                      disabled={busyNode === node.node}
+                      style={{ background: '#52525b', color: '#fff', border: 'none', borderRadius: '6px', padding: '0.4rem 0.65rem', cursor: 'pointer', fontSize: '0.8rem' }}
+                    >
+                      Cek
+                    </button>
+                    <button
+                      type="button"
                       onClick={() => void handleOpenTerminal(node)}
                       disabled={busyNode === node.node}
-                      style={{
-                        background: '#2563eb',
-                        color: '#fff',
-                        border: 'none',
-                        borderRadius: '6px',
-                        padding: '0.4rem 0.65rem',
-                        cursor: 'pointer',
-                        fontSize: '0.8rem',
-                      }}
+                      style={{ background: '#2563eb', color: '#fff', border: 'none', borderRadius: '6px', padding: '0.4rem 0.65rem', cursor: 'pointer', fontSize: '0.8rem' }}
                     >
                       Terminal
                     </button>
+                  </div>
+                  <div style={{ marginTop: '0.35rem', fontSize: '0.72rem', color: '#a1a1aa' }}>
+                    VM: {machineStates[node.node] || '-'} | ID: {machineIdFromUrl(node.url) || '-'}
                   </div>
                 </td>
               </tr>
