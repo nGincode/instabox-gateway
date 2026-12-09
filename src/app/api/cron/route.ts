@@ -130,15 +130,16 @@ async function runCron(req: NextRequest): Promise<NextResponse> {
     const match = urls.find((u) => u.includes(raw));
     if (match) return [match];
     // fallback: assume same order as configured targets/nodes
-    if (activeIndex >= 0 && activeIndex < urls.length) return [urls[activeIndex]];
-    return [];
+    const byIndex = activeIndex >= 0 && activeIndex < urls.length ? urls[activeIndex] : undefined;
+    return byIndex ? [byIndex] : [];
   };
 
   const rotation = await enforceInstaboxRotation();
   const activeTarget = rotation.activeMachineId ? targetsFromRotation(rotation.activeMachineId, apiUrls, rotation.activeIndex) : null;
 
+  const hitUrls: string[] = activeTarget && activeTarget.length > 0 ? activeTarget : apiUrls;
   const results = await Promise.all(
-    (activeTarget ? [activeTarget] : apiUrls).map(async (url) => {
+    hitUrls.map(async (url) => {
       try {
         const res = await fetch(`${url}/api/process`, {
           method: 'POST',
