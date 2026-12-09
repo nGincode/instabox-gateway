@@ -11,7 +11,7 @@ function getWakeTargets(): WakeTarget[] {
       const parsed = JSON.parse(json) as Array<Record<string, unknown>>;
       return parsed
         .map((t) => {
-          const machineIdsRaw = t.machineIds ?? t.machine_ids ?? t.ids;
+          const machineIdsRaw = t.machineId ?? t.machine_id ?? t.id ?? t.machineIds ?? t.machine_ids ?? t.ids;
           const machineIds = Array.isArray(machineIdsRaw)
             ? machineIdsRaw.map((s) => String(s).trim()).filter(Boolean)
             : String(machineIdsRaw || '').split(',').map((s) => s.trim()).filter(Boolean);
