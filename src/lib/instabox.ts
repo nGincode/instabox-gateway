@@ -162,6 +162,25 @@ async function fetchNodeWithWakeup<T>(
   };
 }
 
+function rankIndicesByHealth(
+  indices: number[],
+  healthByIndex: Map<number, NodeHealthStatus>
+): number[] {
+  return [...indices].sort((a, b) => {
+    const ha = healthByIndex.get(a);
+    const hb = healthByIndex.get(b);
+    const onlineA = ha?.online ? 1 : 0;
+    const onlineB = hb?.online ? 1 : 0;
+    if (onlineA !== onlineB) return onlineB - onlineA;
+    const remA = ha?.remainingSessionMinutes ?? -1;
+    const remB = hb?.remainingSessionMinutes ?? -1;
+    if (remA !== remB) return remB - remA;
+    const latA = ha?.latencyMs ?? Number.MAX_SAFE_INTEGER;
+    const latB = hb?.latencyMs ?? Number.MAX_SAFE_INTEGER;
+    return latA - latB;
+  });
+}
+
 export async function dispatchToInstaBox<T = unknown>(
   payload: InstaBoxRequestPayload,
   preferredIndex?: number
@@ -182,7 +201,7 @@ export async function dispatchToInstaBox<T = unknown>(
     };
   }
 
-  const indices = urls.map((_, idx) => idx);
+  let indices = urls.map((_, idx) => idx);
   if (
     typeof preferredIndex === 'number' &&
     preferredIndex >= 1 &&
@@ -191,6 +210,16 @@ export async function dispatchToInstaBox<T = unknown>(
     const targetIdx = preferredIndex - 1;
     indices.splice(targetIdx, 1);
     indices.unshift(targetIdx);
+  } else {
+    // Tanpa preferensi: cek health dulu, prioritaskan node online + sisa sesi terbesar.
+    try {
+      const health = await checkAllNodesHealth();
+      const healthByIndex = new Map<number, NodeHealthStatus>();
+      for (const h of health) healthByIndex.set(h.node - 1, h);
+      indices = rankIndicesByHealth(indices, healthByIndex);
+    } catch {
+      // fallback: urutan asli
+    }
   }
 
   for (const idx of indices) {

@@ -14,6 +14,15 @@ export async function middleware(req: NextRequest): Promise<NextResponse> {
     return NextResponse.next();
   }
 
+  // Izinkan cron eksternal (GitHub Actions) dengan Bearer CRON_SECRET
+  if (pathname === '/api/cron') {
+    const cronSecret = process.env.CRON_SECRET;
+    const auth = req.headers.get('authorization');
+    if (!cronSecret || auth === `Bearer ${cronSecret}`) {
+      return NextResponse.next();
+    }
+  }
+
   const sessionCookie = req.cookies.get(SESSION_COOKIE_NAME)?.value;
   const valid = await verifySessionToken(sessionCookie);
 

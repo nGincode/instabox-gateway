@@ -2,9 +2,11 @@ import { NextRequest, NextResponse } from 'next/server';
 
 export const dynamic = 'force-dynamic';
 
-export async function GET(req: NextRequest): Promise<NextResponse> {
+async function runCron(req: NextRequest): Promise<NextResponse> {
   const authHeader = req.headers.get('authorization');
-  if (process.env.CRON_SECRET && authHeader !== `Bearer ${process.env.CRON_SECRET}`) {
+  const cronSecret = process.env.CRON_SECRET;
+  // Aman default: kalau CRON_SECRET diset, wajib cocok. Kalau tidak diset, izinkan (kompatibel).
+  if (cronSecret && authHeader !== `Bearer ${cronSecret}`) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
   }
 
@@ -37,5 +39,13 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
     })
   );
 
-  return NextResponse.json({ hitAt: Date.now(), results });
+  return NextResponse.json({ hitAt: Date.now(), ok: results.some((r) => r.ok), results });
+}
+
+export async function GET(req: NextRequest): Promise<NextResponse> {
+  return runCron(req);
+}
+
+export async function POST(req: NextRequest): Promise<NextResponse> {
+  return runCron(req);
 }
