@@ -2,38 +2,71 @@ import { NextRequest, NextResponse } from 'next/server';
 
 export const dynamic = 'force-dynamic';
 
-async function wakeInstaboxMachines(): Promise<Array<{ id: string; action: string; ok: boolean; status?: number; state?: string; error?: string }>> {
-  const apiKey = process.env.INSTABOX_API_KEY;
-  const raw = process.env.INSTABOX_MACHINE_IDS || process.env.INSTABOX_MACHINE_ID || '';
-  const ids = raw.split(',').map((s) => s.trim()).filter(Boolean);
-  if (!apiKey || ids.length === 0) return [];
+type WakeTarget = { apiKey: string; machineIds: string[]; apiUrl?: string };
 
-  const base = (process.env.INSTABOX_API_URL || 'https://api.instabox.sh').replace(/\/+$/, '');
-  const headers = { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' };
-
-  return Promise.all(ids.map(async (id) => {
+function getWakeTargets(): WakeTarget[] {
+  const json = process.env.INSTABOX_WAKE_TARGETS;
+  if (json) {
     try {
-      const getRes = await fetch(`${base}/v1/machines/${encodeURIComponent(id)}`, { headers, cache: 'no-store' });
-      const machine = await getRes.json().catch(() => ({} as any));
-      if (!getRes.ok) return { id, action: 'get', ok: false, status: getRes.status, error: machine?.error?.message || machine?.message };
-
-      const state = machine?.state as string | undefined;
-      if (state === 'running') return { id, action: 'none', ok: true, status: 200, state };
-      if (state === 'suspended') {
-        const r = await fetch(`${base}/v1/machines/${encodeURIComponent(id)}/resume`, { method: 'POST', headers, cache: 'no-store' });
-        const j = await r.json().catch(() => ({} as any));
-        return { id, action: 'resume', ok: r.ok, status: r.status, state: j?.state || state, error: r.ok ? undefined : (j?.error?.message || j?.message) };
-      }
-      if (state === 'stopped') {
-        const r = await fetch(`${base}/v1/machines/${encodeURIComponent(id)}/start`, { method: 'POST', headers, cache: 'no-store' });
-        const j = await r.json().catch(() => ({} as any));
-        return { id, action: 'start', ok: r.ok, status: r.status, state: j?.state || state, error: r.ok ? undefined : (j?.error?.message || j?.message) };
-      }
-      return { id, action: 'skip', ok: true, status: getRes.status, state };
-    } catch (err) {
-      return { id, action: 'error', ok: false, error: err instanceof Error ? err.message : 'unknown' };
+      const parsed = JSON.parse(json) as Array<Record<string, unknown>>;
+      return parsed
+        .map((t) => {
+          const machineIdsRaw = t.machineIds ?? t.machine_ids ?? t.ids;
+          const machineIds = Array.isArray(machineIdsRaw)
+            ? machineIdsRaw.map((s) => String(s).trim()).filter(Boolean)
+            : String(machineIdsRaw || '').split(',').map((s) => s.trim()).filter(Boolean);
+          return {
+            apiKey: String(t.apiKey || t.api_key || t.key || '').trim(),
+            machineIds,
+            apiUrl: t.apiUrl ? String(t.apiUrl).trim() : undefined,
+          } as WakeTarget;
+        })
+        .filter((t) => t.apiKey && t.machineIds.length > 0);
+    } catch {
+      return [];
     }
-  }));
+  }
+
+  const apiKey = (process.env.INSTABOX_API_KEY || '').trim();
+  const raw = process.env.INSTABOX_MACHINE_IDS || process.env.INSTABOX_MACHINE_ID || '';
+  const machineIds = raw.split(',').map((s) => s.trim()).filter(Boolean);
+  if (!apiKey || machineIds.length === 0) return [];
+  return [{ apiKey, machineIds }];
+}
+
+async function wakeInstaboxMachines(): Promise<Array<{ id: string; action: string; ok: boolean; status?: number; state?: string; error?: string }>> {
+  const targets = getWakeTargets();
+  if (targets.length === 0) return [];
+
+  const jobs = targets.flatMap((target) => {
+    const base = (target.apiUrl || process.env.INSTABOX_API_URL || 'https://api.instabox.sh').replace(/\/+$/, '');
+    const headers = { Authorization: `Bearer ${target.apiKey}`, 'Content-Type': 'application/json' };
+    return target.machineIds.map(async (id) => {
+      try {
+        const getRes = await fetch(`${base}/v1/machines/${encodeURIComponent(id)}`, { headers, cache: 'no-store' });
+        const machine = await getRes.json().catch(() => ({} as any));
+        if (!getRes.ok) return { id, action: 'get', ok: false, status: getRes.status, error: machine?.error?.message || machine?.message };
+
+        const state = machine?.state as string | undefined;
+        if (state === 'running') return { id, action: 'none', ok: true, status: 200, state };
+        if (state === 'suspended') {
+          const r = await fetch(`${base}/v1/machines/${encodeURIComponent(id)}/resume`, { method: 'POST', headers, cache: 'no-store' });
+          const j = await r.json().catch(() => ({} as any));
+          return { id, action: 'resume', ok: r.ok, status: r.status, state: j?.state || state, error: r.ok ? undefined : (j?.error?.message || j?.message) };
+        }
+        if (state === 'stopped') {
+          const r = await fetch(`${base}/v1/machines/${encodeURIComponent(id)}/start`, { method: 'POST', headers, cache: 'no-store' });
+          const j = await r.json().catch(() => ({} as any));
+          return { id, action: 'start', ok: r.ok, status: r.status, state: j?.state || state, error: r.ok ? undefined : (j?.error?.message || j?.message) };
+        }
+        return { id, action: 'skip', ok: true, status: getRes.status, state };
+      } catch (err) {
+        return { id, action: 'error', ok: false, error: err instanceof Error ? err.message : 'unknown' };
+      }
+    });
+  });
+
+  return Promise.all(jobs);
 }
 
 async function runCron(req: NextRequest): Promise<NextResponse> {
