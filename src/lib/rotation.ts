@@ -85,8 +85,8 @@ export function getNodeAliveMinutes(plan: RotationPlan, nodeIndex: number): numb
 
   if (plan.phase === 'rotation') {
     const index = plan.activeIndex;
-    if (index === nodeIndex) return plan.minutesSinceMidnight - slotStart;
-    return index > nodeIndex ? slotMinutes : 0;
+    if (index === nodeIndex) return Math.max(0, plan.minutesSinceMidnight - slotStart);
+    return nodeIndex < index ? slotMinutes : 0;
   }
 
   // phase 'all': slot rotasi node sudah selesai, lalu hidup sampai sekarang.

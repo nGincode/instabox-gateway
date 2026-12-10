@@ -169,6 +169,7 @@ async function runCron(req: NextRequest): Promise<NextResponse> {
     activeMachineId: plan.activeIndex >= 0 ? machines[plan.activeIndex]?.id ?? null : null,
     activeMachineIds: plan.activeIndices.map((index) => machines[index]?.id).filter(Boolean),
     maxDailyAliveMinutes: plan.maxDailyAliveMinutes,
+    maxDailyAlive: formatMinutes(plan.maxDailyAliveMinutes),
     results,
     uptime,
     instaboxWake,
