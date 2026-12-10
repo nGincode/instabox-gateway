@@ -1,17 +1,27 @@
 import { NextResponse } from 'next/server';
 import { checkAllNodesHealth } from '@/lib/instabox';
 import { getRotationPlan, formatMinutes } from '@/lib/rotation';
+import { readUptimeStore } from '@/lib/uptime-store';
 
 export const dynamic = 'force-dynamic';
 
 export async function GET(): Promise<NextResponse> {
-  const nodes = await checkAllNodesHealth();
+  const [nodes, store] = await Promise.all([checkAllNodesHealth(), readUptimeStore()]);
   const plan = getRotationPlan(nodes.length);
+
+  const enriched = nodes.map((node) => {
+    const machineId = node.url.includes('://3000-')
+      ? `m_${new URL(node.url).hostname.split('.')[0]?.replace(/^3000-/, '')}`
+      : '';
+    const record = machineId ? store?.nodes[machineId] : undefined;
+    return record ? { ...node, storedAliveMinutes: record.aliveMinutes } : node;
+  });
 
   return NextResponse.json({
     totalNodes: nodes.length,
     onlineNodes: nodes.filter((n) => n.online).length,
     rotation: {
+      mode: plan.mode,
       timeZone: plan.timeZone,
       localTime: plan.localTime,
       dayKey: plan.dayKey,
@@ -22,6 +32,19 @@ export async function GET(): Promise<NextResponse> {
       maxDailyAliveMinutes: plan.maxDailyAliveMinutes,
       maxDailyAlive: formatMinutes(plan.maxDailyAliveMinutes),
     },
-    nodes,
+    uptimeData: store
+      ? {
+          dayKey: store.dayKey,
+          updatedAt: store.updatedAt,
+          saved: true,
+          nodes: Object.entries(store.nodes).map(([id, record]) => ({
+            id,
+            aliveMinutes: record.aliveMinutes,
+            alive: formatMinutes(record.aliveMinutes),
+            lastRefreshAt: record.lastRefreshAt,
+          })),
+        }
+      : { saved: false, dayKey: null, nodes: [] },
+    nodes: enriched,
   });
 }

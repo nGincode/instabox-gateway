@@ -262,11 +262,11 @@ export function NodeTable({ initialNodes }: { initialNodes: NodeHealthStatus[] }
                 </td>
                 <td style={{ padding: '0.75rem' }}>
                   <div>
-                    <strong>{formatMinutes(node.todayAliveMinutes)}</strong>
+                    <strong>{formatMinutes(node.storedAliveMinutes ?? node.todayAliveMinutes)}</strong>
                     <span style={{ color: '#71717a' }}> / {formatMinutes(node.maxDailyAliveMinutes)}</span>
                   </div>
                   <div style={{ fontSize: '0.75rem', color: node.rotationActive ? '#4ade80' : '#71717a' }}>
-                    {node.rotationActive ? 'Giliran hidup' : 'Jeda rotasi'}
+                    {node.rotationActive ? 'Target hidup' : 'Jeda rotasi'}
                   </div>
                 </td>
                 <td style={{ padding: '0.75rem' }}>

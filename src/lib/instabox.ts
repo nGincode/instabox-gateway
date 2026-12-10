@@ -49,6 +49,8 @@ export interface NodeHealthStatus {
   todayAliveMinutes?: number;
   maxDailyAliveMinutes?: number;
   rotationActive?: boolean;
+  /** Menit hidup hari ini hasil catatan /api/cron (Global Config). */
+  storedAliveMinutes?: number;
 }
 
 export function formatUptime(seconds: number): string {

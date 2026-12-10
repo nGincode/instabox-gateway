@@ -1,8 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getWakeTargets } from '@/lib/instabox-control';
 import { getRotationPlan, getNodeAliveMinutes, formatMinutes } from '@/lib/rotation';
+import { readUptimeStore, writeUptimeStore, emptyStore, type UptimeStore } from '@/lib/uptime-store';
 
 export const dynamic = 'force-dynamic';
+export const maxDuration = 60;
 
 type WakeResult = {
   id: string;
@@ -15,6 +17,15 @@ type WakeResult = {
 };
 
 type Machine = { id: string; base: string; headers: Record<string, string> };
+
+type MachineInfo = {
+  ok: boolean;
+  status: number;
+  state?: string;
+  runStartedAt?: string | null;
+  maxRunMinutes?: number;
+  error?: string;
+};
 
 function flattenMachines(): Machine[] {
   return getWakeTargets().flatMap((target) => {
@@ -30,70 +41,68 @@ function flattenMachines(): Machine[] {
 function idemHeaders(machine: Machine, action: string): Record<string, string> {
   return {
     ...machine.headers,
-    'Idempotency-Key': `gw-cron-${action}-${machine.id}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`.slice(0, 200),
+    'Idempotency-Key': `gw-${action}-${machine.id}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`.slice(0, 200),
   };
 }
 
-async function readState(machine: Machine): Promise<{ ok: boolean; status: number; state?: string; error?: string }> {
-  const res = await fetch(`${machine.base}/v1/machines/${encodeURIComponent(machine.id)}`, {
-    headers: machine.headers,
-    cache: 'no-store',
-  });
-  const json = (await res.json().catch(() => ({}))) as { state?: string; error?: { message?: string }; message?: string };
-  if (!res.ok) {
-    return { ok: false, status: res.status, error: json?.error?.message || json?.message || 'status failed' };
-  }
-  return { ok: true, status: res.status, state: json?.state };
-}
-
-async function act(machine: Machine, action: 'start' | 'resume' | 'suspend', currentState?: string): Promise<WakeResult> {
-  const res = await fetch(`${machine.base}/v1/machines/${encodeURIComponent(machine.id)}/${action}`, {
-    method: 'POST',
-    headers: idemHeaders(machine, action),
-    cache: 'no-store',
-  });
-  const json = (await res.json().catch(() => ({}))) as { state?: string; error?: { message?: string }; message?: string };
-  return {
-    id: machine.id,
-    action,
-    ok: res.ok,
-    status: res.status,
-    state: json?.state || currentState,
-    error: res.ok ? undefined : json?.error?.message || json?.message,
-    activeSlot: action !== 'suspend',
-  };
-}
-
-async function syncMachine(machine: Machine, shouldRun: boolean): Promise<WakeResult> {
+async function readMachine(machine: Machine): Promise<MachineInfo> {
   try {
-    const current = await readState(machine);
-    if (!current.ok) {
-      return { id: machine.id, action: 'get', ok: false, status: current.status, error: current.error, activeSlot: shouldRun };
+    const res = await fetch(`${machine.base}/v1/machines/${encodeURIComponent(machine.id)}`, {
+      headers: machine.headers,
+      cache: 'no-store',
+    });
+    const json = (await res.json().catch(() => ({}))) as {
+      state?: string;
+      runStartedAt?: string | null;
+      maxRunMinutes?: number;
+      error?: { message?: string };
+      message?: string;
+    };
+    if (!res.ok) {
+      return { ok: false, status: res.status, error: json?.error?.message || json?.message || 'status failed' };
     }
-
-    const state = current.state;
-    if (shouldRun) {
-      if (state === 'running') return { id: machine.id, action: 'none', ok: true, status: 200, state, activeSlot: true };
-      const action = state === 'stopped' ? 'start' : 'resume';
-      const result = await act(machine, action, state);
-      return { ...result, ok: result.ok, activeSlot: true };
-    }
-
-    if (state === 'running') {
-      const result = await act(machine, 'suspend', state);
-      return { ...result, activeSlot: false };
-    }
-    return { id: machine.id, action: 'none', ok: true, status: 200, state, activeSlot: false };
+    return {
+      ok: true,
+      status: res.status,
+      state: json?.state,
+      runStartedAt: json?.runStartedAt ?? null,
+      maxRunMinutes: typeof json?.maxRunMinutes === 'number' ? json.maxRunMinutes : undefined,
+    };
   } catch (err) {
+    return { ok: false, status: 0, error: err instanceof Error ? err.message : 'unknown' };
+  }
+}
+
+async function act(machine: Machine, action: 'start' | 'resume' | 'suspend', state?: string): Promise<WakeResult> {
+  try {
+    const res = await fetch(`${machine.base}/v1/machines/${encodeURIComponent(machine.id)}/${action}`, {
+      method: 'POST',
+      headers: idemHeaders(machine, action),
+      cache: 'no-store',
+    });
+    const json = (await res.json().catch(() => ({}))) as { state?: string; error?: { message?: string }; message?: string };
     return {
       id: machine.id,
-      action: 'error',
-      ok: false,
-      error: err instanceof Error ? err.message : 'unknown',
-      activeSlot: shouldRun,
+      action,
+      ok: res.ok,
+      status: res.status,
+      state: json?.state || state,
+      error: res.ok ? undefined : json?.error?.message || json?.message,
+      activeSlot: action !== 'suspend',
     };
+  } catch (err) {
+    return { id: machine.id, action, ok: false, error: err instanceof Error ? err.message : 'unknown', activeSlot: action !== 'suspend' };
   }
 }
+
+function elapsedMinutes(sinceIso?: string | null): number | null {
+  if (!sinceIso) return null;
+  const started = Date.parse(sinceIso);
+  if (!Number.isFinite(started)) return null;
+  return Math.max(0, Math.floor((Date.now() - started) / 60000));
+}
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 async function runCron(req: NextRequest): Promise<NextResponse> {
   const authHeader = req.headers.get('authorization');
@@ -110,26 +119,89 @@ async function runCron(req: NextRequest): Promise<NextResponse> {
 
   const machines = flattenMachines();
   const plan = getRotationPlan(machines.length);
-  const activeSet = new Set(plan.activeIndices);
+  const now = Date.now();
 
-  // Hidupkan dulu node slot aktif, baru suspend sisanya (hindari downtime).
-  const activeResults = await Promise.all(
-    machines.map((machine, index) => (activeSet.has(index) ? syncMachine(machine, true) : Promise.resolve(null)))
-  );
-  const idleResults = await Promise.all(
-    machines.map((machine, index) => (activeSet.has(index) ? Promise.resolve(null) : syncMachine(machine, false)))
-  );
-  const instaboxWake = [...activeResults, ...idleResults]
-    .filter((result): result is WakeResult => Boolean(result))
-    .sort((a, b) => Number(b.activeSlot) - Number(a.activeSlot));
+  // ==== data uptime persisten (Global Config) ====
+  const previous = await readUptimeStore();
+  const store: UptimeStore =
+    previous && previous.dayKey === plan.dayKey ? previous : emptyStore(plan.dayKey, plan.mode);
+  store.updatedAt = previous?.dayKey === plan.dayKey ? previous.updatedAt : now;
+  store.mode = plan.mode;
 
-  // Keepalive hanya ke node yang seharusnya hidup.
-  const activeUrls = plan.phase === 'all'
-    ? apiUrls
-    : apiUrls.filter((url) => {
-        const machine = machines[plan.activeIndex];
-        return machine ? url.includes(machine.id.replace(/^m_/, '')) : false;
-      });
+  const tickDelta = Math.min(30, Math.max(0, Math.floor((now - store.updatedAt) / 60000)));
+
+  // ==== baca state semua mesin ====
+  const infos = await Promise.all(machines.map((machine) => readMachine(machine)));
+
+  for (let i = 0; i < machines.length; i += 1) {
+    const machine = machines[i];
+    const info = infos[i];
+    if (!machine || !info) continue;
+    const record = store.nodes[machine.id] ?? { aliveMinutes: 0, lastSeenAt: null, lastRefreshAt: null };
+    if (info.ok && info.state === 'running') {
+      record.aliveMinutes = Math.min(24 * 60, record.aliveMinutes + tickDelta);
+      record.lastSeenAt = now;
+    }
+    store.nodes[machine.id] = record;
+  }
+
+  // ==== kadangkan sesi: suspend singkat + resume, satu node per tick ====
+  const refreshAfterMinutes = Number(process.env.INSTABOX_REFRESH_AFTER_MINUTES || '240');
+  const refreshResults: WakeResult[] = [];
+  const offlineResults: WakeResult[] = [];
+
+  for (let i = 0; i < machines.length; i += 1) {
+    const machine = machines[i];
+    const info = infos[i];
+    if (!machine || !info?.ok) continue;
+    if (info.state === 'suspended' || info.state === 'stopped') {
+      offlineResults.push(await act(machine, info.state === 'stopped' ? 'start' : 'resume', info.state));
+    }
+  }
+
+  if (plan.mode === 'continuous') {
+    const candidates = machines
+      .map((machine, index) => {
+        const info = infos[index];
+        const record = store.nodes[machine.id];
+        const elapsed = elapsedMinutes(info?.runStartedAt);
+        const budget = info?.maxRunMinutes ? Math.max(60, info.maxRunMinutes) : 480;
+        // Refresh sebelum max-run: sisa 30 menit. Limit baru setelah resume = 120,
+        // jadi minimal 90 menit supaya tidak kena cooldown max-run.
+        const threshold = Math.min(refreshAfterMinutes, Math.max(60, budget - 30));
+        const recentlyRefreshed = record?.lastRefreshAt ? now - record.lastRefreshAt < 20 * 60 * 1000 : false;
+        return { machine, info, elapsed, threshold, recentlyRefreshed };
+      })
+      .filter((c) => c.info?.ok && c.info.state === 'running' && c.elapsed !== null && c.elapsed >= c.threshold && !c.recentlyRefreshed)
+      .sort((a, b) => (b.elapsed ?? 0) - (a.elapsed ?? 0));
+
+    // Sisakan minimal 2 node hidup: maksimal 2 refresh per tick, 1 per akun.
+    let runningCount = infos.filter((info) => info.ok && info.state === 'running').length;
+    let refreshedThisTick = 0;
+    for (const pick of candidates) {
+      if (refreshedThisTick >= 2) break;
+      if (runningCount <= 2) break;
+      const suspend = await act(pick.machine, 'suspend', pick.info?.state);
+      refreshResults.push(suspend);
+      if (!suspend.ok) continue;
+      runningCount -= 1;
+      refreshedThisTick += 1;
+      await sleep(5000);
+      const resume = await act(pick.machine, 'resume', 'suspended');
+      refreshResults.push(resume);
+      if (resume.ok) runningCount += 1;
+      const record = store.nodes[pick.machine.id];
+      if (record && resume.ok) record.lastRefreshAt = now;
+    }
+  }
+
+  const instaboxWake = [...refreshResults, ...offlineResults].sort((a, b) => Number(b.activeSlot) - Number(a.activeSlot));
+
+  // ==== hit keepalive ke node yang seharusnya hidup ====
+  const activeUrls = plan.phase === 'all' ? apiUrls : apiUrls.filter((url) => {
+    const machine = machines[plan.activeIndex];
+    return machine ? url.includes(machine.id.replace(/^m_/, '')) : false;
+  });
   const hitUrls = activeUrls.length > 0 ? activeUrls : apiUrls;
 
   const results = await Promise.all(
@@ -148,30 +220,40 @@ async function runCron(req: NextRequest): Promise<NextResponse> {
     })
   );
 
-  const uptime = machines.map((machine, index) => ({
-    id: machine.id,
-    activeSlot: activeSet.has(index),
-    todayAliveMinutes: getNodeAliveMinutes(plan, index),
-    todayAlive: formatMinutes(getNodeAliveMinutes(plan, index)),
-    maxDailyAliveMinutes: plan.maxDailyAliveMinutes,
-    maxDailyAlive: formatMinutes(plan.maxDailyAliveMinutes),
-  }));
+  // ==== simpan data uptime ====
+  store.updatedAt = now;
+  const save = await writeUptimeStore(store);
+
+  const uptime = machines.map((machine, index) => {
+    const record = store.nodes[machine.id];
+    const aliveMinutes = record?.aliveMinutes ?? getNodeAliveMinutes(plan, index);
+    return {
+      id: machine.id,
+      state: infos[index]?.state,
+      running: infos[index]?.state === 'running',
+      aliveMinutesToday: aliveMinutes,
+      aliveToday: formatMinutes(aliveMinutes),
+      maxDailyAliveMinutes: plan.maxDailyAliveMinutes,
+      maxDailyAlive: formatMinutes(plan.maxDailyAliveMinutes),
+    };
+  });
 
   return NextResponse.json({
-    hitAt: Date.now(),
+    hitAt: now,
     ok: results.some((r) => r.ok),
     dayKey: plan.dayKey,
     localTime: `${plan.timeZone} ${plan.localTime}`,
+    mode: plan.mode,
     phase: plan.phase,
-    rotationHours: plan.slotHours,
-    rotationSlots: plan.rotationSlots,
     activeIndex: plan.activeIndex,
     activeMachineId: plan.activeIndex >= 0 ? machines[plan.activeIndex]?.id ?? null : null,
-    activeMachineIds: plan.activeIndices.map((index) => machines[index]?.id).filter(Boolean),
     maxDailyAliveMinutes: plan.maxDailyAliveMinutes,
     maxDailyAlive: formatMinutes(plan.maxDailyAliveMinutes),
     results,
     uptime,
+    storeSaved: save.ok,
+    storeError: save.error,
+    refreshedMachineId: refreshResults[0]?.id ?? null,
     instaboxWake,
   });
 }
