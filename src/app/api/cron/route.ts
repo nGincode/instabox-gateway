@@ -1,163 +1,178 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { getWakeTargets } from '@/lib/instabox-control';
+import { getRotationPlan, getNodeAliveMinutes, formatMinutes } from '@/lib/rotation';
 
 export const dynamic = 'force-dynamic';
 
-type WakeTarget = { apiKey: string; machineIds: string[]; apiUrl?: string };
+type WakeResult = {
+  id: string;
+  action: string;
+  ok: boolean;
+  status?: number;
+  state?: string;
+  error?: string;
+  activeSlot: boolean;
+};
 
-function getWakeTargets(): WakeTarget[] {
-  const json = process.env.INSTABOX_WAKE_TARGETS;
-  if (json) {
-    try {
-      const parsed = JSON.parse(json) as Array<Record<string, unknown>>;
-      return parsed
-        .map((t) => {
-          const machineIdsRaw = t.machineId ?? t.machine_id ?? t.id ?? t.machineIds ?? t.machine_ids ?? t.ids;
-          const machineIds = Array.isArray(machineIdsRaw)
-            ? machineIdsRaw.map((s) => String(s).trim()).filter(Boolean)
-            : String(machineIdsRaw || '').split(',').map((s) => s.trim()).filter(Boolean);
-          return {
-            apiKey: String(t.apiKey || t.api_key || t.key || '').trim(),
-            machineIds,
-            apiUrl: t.apiUrl ? String(t.apiUrl).trim() : undefined,
-          } as WakeTarget;
-        })
-        .filter((t) => t.apiKey && t.machineIds.length > 0);
-    } catch {
-      return [];
-    }
-  }
+type Machine = { id: string; base: string; headers: Record<string, string> };
 
-  const apiKey = (process.env.INSTABOX_API_KEY || '').trim();
-  const raw = process.env.INSTABOX_MACHINE_IDS || process.env.INSTABOX_MACHINE_ID || '';
-  const machineIds = raw.split(',').map((s) => s.trim()).filter(Boolean);
-  if (!apiKey || machineIds.length === 0) return [];
-  return [{ apiKey, machineIds }];
-}
-
-type InstaboxWakeResult = { id: string; action: string; ok: boolean; status?: number; state?: string; error?: string; activeSlot?: boolean };
-
-function getRotationHours(): number {
-  const n = Number(process.env.INSTABOX_ROTATION_HOURS || '2');
-  return Number.isFinite(n) && n > 0 ? n : 2;
-}
-
-async function enforceInstaboxRotation(): Promise<{ rotationHours: number; activeIndex: number; activeMachineId: string | null; results: InstaboxWakeResult[] }> {
-  const targets = getWakeTargets();
-  const flat = targets.flatMap((target) => {
+function flattenMachines(): Machine[] {
+  return getWakeTargets().flatMap((target) => {
     const base = (target.apiUrl || process.env.INSTABOX_API_URL || 'https://api.instabox.sh').replace(/\/+$/, '');
     const headers = { Authorization: `Bearer ${target.apiKey}`, 'Content-Type': 'application/json' };
-    return target.machineIds.map((idRaw) => {
-      const id = idRaw.trim().startsWith('m_') ? idRaw.trim() : `m_${idRaw.trim()}`;
+    return target.machineIds.map((raw) => {
+      const id = raw.trim().startsWith('m_') ? raw.trim() : `m_${raw.trim()}`;
       return { id, base, headers };
     });
   });
+}
 
-  const rotationHours = getRotationHours();
-  if (flat.length === 0) return { rotationHours, activeIndex: -1, activeMachineId: null, results: [] };
-
-  const activeIndex = Math.floor(Date.now() / (rotationHours * 60 * 60 * 1000)) % flat.length;
-  const active = flat[activeIndex];
-  const activeMachineId = active?.id ?? null;
-
-  const idem = (headers: Record<string, string>, action: string, id: string) => ({
-    ...headers,
-    'Idempotency-Key': `gw-cron-${action}-${id}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`.slice(0, 200),
-  });
-
-  const runOne = async (item: { id: string; base: string; headers: Record<string, string> }, shouldBeActive: boolean): Promise<InstaboxWakeResult> => {
-    try {
-      const getRes = await fetch(`${item.base}/v1/machines/${encodeURIComponent(item.id)}`, { headers: item.headers, cache: 'no-store' });
-      const machine = await getRes.json().catch(() => ({} as any));
-      if (!getRes.ok) return { id: item.id, action: 'get', ok: false, status: getRes.status, error: machine?.error?.message || machine?.message, activeSlot: shouldBeActive };
-
-      const state = machine?.state as string | undefined;
-      if (shouldBeActive) {
-        if (state === 'running') return { id: item.id, action: 'none', ok: true, status: 200, state, activeSlot: true };
-        if (state === 'suspended') {
-          const r = await fetch(`${item.base}/v1/machines/${encodeURIComponent(item.id)}/resume`, { method: 'POST', headers: idem(item.headers, 'resume', item.id), cache: 'no-store' });
-          const j = await r.json().catch(() => ({} as any));
-          return { id: item.id, action: 'resume', ok: r.ok, status: r.status, state: j?.state || state, error: r.ok ? undefined : (j?.error?.message || j?.message), activeSlot: true };
-        }
-        if (state === 'stopped') {
-          const r = await fetch(`${item.base}/v1/machines/${encodeURIComponent(item.id)}/start`, { method: 'POST', headers: idem(item.headers, 'start', item.id), cache: 'no-store' });
-          const j = await r.json().catch(() => ({} as any));
-          return { id: item.id, action: 'start', ok: r.ok, status: r.status, state: j?.state || state, error: r.ok ? undefined : (j?.error?.message || j?.message), activeSlot: true };
-        }
-        return { id: item.id, action: 'skip', ok: true, status: getRes.status, state, activeSlot: true };
-      }
-
-      // not active slot: keep suspended/stopped
-      if (state === 'running') {
-        const r = await fetch(`${item.base}/v1/machines/${encodeURIComponent(item.id)}/suspend`, { method: 'POST', headers: idem(item.headers, 'suspend', item.id), cache: 'no-store' });
-        const j = await r.json().catch(() => ({} as any));
-        return { id: item.id, action: 'suspend', ok: r.ok, status: r.status, state: j?.state || state, error: r.ok ? undefined : (j?.error?.message || j?.message), activeSlot: false };
-      }
-      return { id: item.id, action: 'none', ok: true, status: getRes.status, state, activeSlot: false };
-    } catch (err) {
-      return { id: item.id, action: 'error', ok: false, error: err instanceof Error ? err.message : 'unknown', activeSlot: shouldBeActive };
-    }
+function idemHeaders(machine: Machine, action: string): Record<string, string> {
+  return {
+    ...machine.headers,
+    'Idempotency-Key': `gw-cron-${action}-${machine.id}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`.slice(0, 200),
   };
+}
 
-  // Ensure active node first, then suspend others.
-  const activeResult = active ? await runOne(active, true) : null;
-  const otherResults = await Promise.all(flat.map((item, i) => (i === activeIndex ? Promise.resolve(null) : runOne(item, false))));
-  const results = [activeResult, ...otherResults].filter((r): r is InstaboxWakeResult => Boolean(r));
+async function readState(machine: Machine): Promise<{ ok: boolean; status: number; state?: string; error?: string }> {
+  const res = await fetch(`${machine.base}/v1/machines/${encodeURIComponent(machine.id)}`, {
+    headers: machine.headers,
+    cache: 'no-store',
+  });
+  const json = (await res.json().catch(() => ({}))) as { state?: string; error?: { message?: string }; message?: string };
+  if (!res.ok) {
+    return { ok: false, status: res.status, error: json?.error?.message || json?.message || 'status failed' };
+  }
+  return { ok: true, status: res.status, state: json?.state };
+}
 
-  return { rotationHours, activeIndex, activeMachineId, results };
+async function act(machine: Machine, action: 'start' | 'resume' | 'suspend', currentState?: string): Promise<WakeResult> {
+  const res = await fetch(`${machine.base}/v1/machines/${encodeURIComponent(machine.id)}/${action}`, {
+    method: 'POST',
+    headers: idemHeaders(machine, action),
+    cache: 'no-store',
+  });
+  const json = (await res.json().catch(() => ({}))) as { state?: string; error?: { message?: string }; message?: string };
+  return {
+    id: machine.id,
+    action,
+    ok: res.ok,
+    status: res.status,
+    state: json?.state || currentState,
+    error: res.ok ? undefined : json?.error?.message || json?.message,
+    activeSlot: action !== 'suspend',
+  };
+}
+
+async function syncMachine(machine: Machine, shouldRun: boolean): Promise<WakeResult> {
+  try {
+    const current = await readState(machine);
+    if (!current.ok) {
+      return { id: machine.id, action: 'get', ok: false, status: current.status, error: current.error, activeSlot: shouldRun };
+    }
+
+    const state = current.state;
+    if (shouldRun) {
+      if (state === 'running') return { id: machine.id, action: 'none', ok: true, status: 200, state, activeSlot: true };
+      const action = state === 'stopped' ? 'start' : 'resume';
+      const result = await act(machine, action, state);
+      return { ...result, ok: result.ok, activeSlot: true };
+    }
+
+    if (state === 'running') {
+      const result = await act(machine, 'suspend', state);
+      return { ...result, activeSlot: false };
+    }
+    return { id: machine.id, action: 'none', ok: true, status: 200, state, activeSlot: false };
+  } catch (err) {
+    return {
+      id: machine.id,
+      action: 'error',
+      ok: false,
+      error: err instanceof Error ? err.message : 'unknown',
+      activeSlot: shouldRun,
+    };
+  }
 }
 
 async function runCron(req: NextRequest): Promise<NextResponse> {
   const authHeader = req.headers.get('authorization');
   const cronSecret = process.env.CRON_SECRET;
-  // Aman default: kalau CRON_SECRET diset, wajib cocok. Kalau tidak diset, izinkan (kompatibel).
   if (cronSecret && authHeader !== `Bearer ${cronSecret}`) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
   }
 
-  const rawUrls = process.env.INSTABOX_URLS || '';
-  const secret =
-    process.env.INSTABOX_SECRET ||
-    'ibx_9f4e2a81c7d04b639a1e5f8c2d7b4019e6a3c8d5f1b20748a9c6e3d1b5f08247';
-
-  const apiUrls = rawUrls
+  const secret = process.env.INSTABOX_SECRET || '';
+  const apiUrls = (process.env.INSTABOX_URLS || '')
     .split(',')
-    .map((entry) => entry.trim().split('|')[0]?.replace(/\/+$/, ''))
-    .filter((url): url is string => Boolean(url));
+    .map((entry) => entry.trim().split('|')[0]?.replace(/\/+$/, '') ?? '')
+    .filter((url) => url.startsWith('http'));
 
-  const targetsFromRotation = (activeMachineId: string, urls: string[], activeIndex: number): string[] => {
-    // map m_<id> to url containing 3000-<id>.
-    const raw = activeMachineId.startsWith('m_') ? activeMachineId.slice(2) : activeMachineId;
-    const match = urls.find((u) => u.includes(raw));
-    if (match) return [match];
-    // fallback: assume same order as configured targets/nodes
-    const byIndex = activeIndex >= 0 && activeIndex < urls.length ? urls[activeIndex] : undefined;
-    return byIndex ? [byIndex] : [];
-  };
+  const machines = flattenMachines();
+  const plan = getRotationPlan(machines.length);
+  const activeSet = new Set(plan.activeIndices);
 
-  const rotation = await enforceInstaboxRotation();
-  const activeTarget = rotation.activeMachineId ? targetsFromRotation(rotation.activeMachineId, apiUrls, rotation.activeIndex) : null;
+  // Hidupkan dulu node slot aktif, baru suspend sisanya (hindari downtime).
+  const activeResults = await Promise.all(
+    machines.map((machine, index) => (activeSet.has(index) ? syncMachine(machine, true) : Promise.resolve(null)))
+  );
+  const idleResults = await Promise.all(
+    machines.map((machine, index) => (activeSet.has(index) ? Promise.resolve(null) : syncMachine(machine, false)))
+  );
+  const instaboxWake = [...activeResults, ...idleResults]
+    .filter((result): result is WakeResult => Boolean(result))
+    .sort((a, b) => Number(b.activeSlot) - Number(a.activeSlot));
 
-  const hitUrls: string[] = activeTarget && activeTarget.length > 0 ? activeTarget : apiUrls;
+  // Keepalive hanya ke node yang seharusnya hidup.
+  const activeUrls = plan.phase === 'all'
+    ? apiUrls
+    : apiUrls.filter((url) => {
+        const machine = machines[plan.activeIndex];
+        return machine ? url.includes(machine.id.replace(/^m_/, '')) : false;
+      });
+  const hitUrls = activeUrls.length > 0 ? activeUrls : apiUrls;
+
   const results = await Promise.all(
     hitUrls.map(async (url) => {
       try {
         const res = await fetch(`${url}/api/process`, {
           method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'x-instabox-secret': secret,
-          },
-          body: JSON.stringify({ ping: true, source: 'cron', activeMachineId: rotation.activeMachineId, rotationHours: rotation.rotationHours }),
+          headers: { 'Content-Type': 'application/json', 'x-instabox-secret': secret },
+          body: JSON.stringify({ ping: true, source: 'cron', phase: plan.phase, dayKey: plan.dayKey }),
           cache: 'no-store',
         });
-        return { url, ok: res.ok, status: res.status, activeSlot: true };
+        return { url, ok: res.ok, status: res.status };
       } catch {
-        return { url, ok: false, status: 500, activeSlot: true };
+        return { url, ok: false, status: 500 };
       }
     })
   );
 
-  return NextResponse.json({ hitAt: Date.now(), ok: results.some((r) => r.ok), rotationHours: rotation.rotationHours, activeIndex: rotation.activeIndex, activeMachineId: rotation.activeMachineId, results, instaboxWake: rotation.results });
+  const uptime = machines.map((machine, index) => ({
+    id: machine.id,
+    activeSlot: activeSet.has(index),
+    todayAliveMinutes: getNodeAliveMinutes(plan, index),
+    todayAlive: formatMinutes(getNodeAliveMinutes(plan, index)),
+    maxDailyAliveMinutes: plan.maxDailyAliveMinutes,
+    maxDailyAlive: formatMinutes(plan.maxDailyAliveMinutes),
+  }));
+
+  return NextResponse.json({
+    hitAt: Date.now(),
+    ok: results.some((r) => r.ok),
+    dayKey: plan.dayKey,
+    localTime: `${plan.timeZone} ${plan.localTime}`,
+    phase: plan.phase,
+    rotationHours: plan.slotHours,
+    rotationSlots: plan.rotationSlots,
+    activeIndex: plan.activeIndex,
+    activeMachineId: plan.activeIndex >= 0 ? machines[plan.activeIndex]?.id ?? null : null,
+    activeMachineIds: plan.activeIndices.map((index) => machines[index]?.id).filter(Boolean),
+    maxDailyAliveMinutes: plan.maxDailyAliveMinutes,
+    results,
+    uptime,
+    instaboxWake,
+  });
 }
 
 export async function GET(req: NextRequest): Promise<NextResponse> {

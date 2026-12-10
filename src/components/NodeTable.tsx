@@ -4,6 +4,12 @@ import React, { useState } from 'react';
 import { useRouter } from 'next/navigation';
 import type { NodeHealthStatus } from '@/lib/instabox';
 
+function formatMinutes(minutes?: number): string {
+  if (typeof minutes !== 'number') return '-';
+  const total = Math.max(0, Math.floor(minutes));
+  return `${Math.floor(total / 60)}j ${total % 60}m`;
+}
+
 function machineIdFromUrl(url: string): string | null {
   try {
     const host = new URL(url).hostname; // e.g. 3000-agrfi....instabox.tech
@@ -230,6 +236,7 @@ export function NodeTable({ initialNodes }: { initialNodes: NodeHealthStatus[] }
               <th style={{ padding: '0.75rem' }}>URL</th>
               <th style={{ padding: '0.75rem' }}>Status</th>
               <th style={{ padding: '0.75rem' }}>Uptime Proses (estimasi sisa sesi)</th>
+              <th style={{ padding: '0.75rem' }}>Hidup Hari Ini / Max per Hari</th>
               <th style={{ padding: '0.75rem' }}>Hit Terakhir</th>
               <th style={{ padding: '0.75rem' }}>Latensi Respons</th>
               <th style={{ padding: '0.75rem' }}>Aksi</th>
@@ -252,6 +259,15 @@ export function NodeTable({ initialNodes }: { initialNodes: NodeHealthStatus[] }
                       Sisa ±{Math.floor(node.remainingSessionMinutes / 60)}j {node.remainingSessionMinutes % 60}m
                     </div>
                   )}
+                </td>
+                <td style={{ padding: '0.75rem' }}>
+                  <div>
+                    <strong>{formatMinutes(node.todayAliveMinutes)}</strong>
+                    <span style={{ color: '#71717a' }}> / {formatMinutes(node.maxDailyAliveMinutes)}</span>
+                  </div>
+                  <div style={{ fontSize: '0.75rem', color: node.rotationActive ? '#4ade80' : '#71717a' }}>
+                    {node.rotationActive ? 'Giliran hidup' : 'Jeda rotasi'}
+                  </div>
                 </td>
                 <td style={{ padding: '0.75rem' }}>
                   {node.lastHitMinutesAgo !== null ? (

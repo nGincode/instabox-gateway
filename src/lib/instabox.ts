@@ -1,3 +1,5 @@
+import { getRotationPlan, getNodeAliveMinutes } from './rotation';
+
 export interface InstaBoxRequestPayload {
   [key: string]: unknown;
 }
@@ -43,6 +45,10 @@ export interface NodeHealthStatus {
   latencyMs: number;
   speedRating: 'Cepat' | 'Normal' | 'Cold-Wake' | 'Offline';
   error?: string;
+  /** Jadwal rotasi: menit hidup hari ini (dihitung dari jam, tetap benar walau gateway restart). */
+  todayAliveMinutes?: number;
+  maxDailyAliveMinutes?: number;
+  rotationActive?: boolean;
 }
 
 export function formatUptime(seconds: number): string {
@@ -279,6 +285,8 @@ export async function dispatchToInstaBox<T = unknown>(
 export async function checkAllNodesHealth(): Promise<NodeHealthStatus[]> {
   const nodes = getConfiguredNodes();
   const now = Date.now();
+  const rotation = getRotationPlan(nodes.length);
+  const activeSet = new Set(rotation.activeIndices);
 
   return Promise.all(
     nodes.map(async (item, idx): Promise<NodeHealthStatus> => {
@@ -315,6 +323,9 @@ export async function checkAllNodesHealth(): Promise<NodeHealthStatus[]> {
           lastHitMinutesAgo,
           latencyMs,
           speedRating: classifyLatency(res.ok, latencyMs),
+          todayAliveMinutes: getNodeAliveMinutes(rotation, idx),
+          maxDailyAliveMinutes: rotation.maxDailyAliveMinutes,
+          rotationActive: activeSet.has(idx),
         };
       } catch (err) {
         const latencyMs = Date.now() - start;
@@ -331,6 +342,9 @@ export async function checkAllNodesHealth(): Promise<NodeHealthStatus[]> {
           latencyMs,
           speedRating: 'Offline',
           error: err instanceof Error ? err.message : 'Unreachable',
+          todayAliveMinutes: getNodeAliveMinutes(rotation, idx),
+          maxDailyAliveMinutes: rotation.maxDailyAliveMinutes,
+          rotationActive: activeSet.has(idx),
         };
       }
     })
