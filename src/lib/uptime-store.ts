@@ -57,9 +57,14 @@ export async function writeUptimeStore(store: UptimeStore): Promise<{ ok: boolea
   if (!token || !configId) return { ok: false, skipped: true, error: 'VERCEL_API_TOKEN/GLOBAL_CONFIG belum ada' };
 
   const teamId = process.env.VERCEL_TEAM_ID;
-  const url = `https://api.vercel.com/v1/global-config/${encodeURIComponent(configId)}/items${teamId ? `?teamId=${encodeURIComponent(teamId)}` : ''}`;
+  const q = teamId ? `?teamId=${encodeURIComponent(teamId)}` : '';
+  // Coba endpoint global-config lalu edge-config (Global Config = Edge Config di baliknya).
+  const urls = [
+    `https://api.vercel.com/v1/global-config/${encodeURIComponent(configId)}/items${q}`,
+    `https://api.vercel.com/v1/edge-config/${encodeURIComponent(configId)}/items${q}`,
+  ];
 
-  const send = async (operation: 'upsert' | 'create' | 'update') => {
+  const sendWith = async (url: string, operation: 'upsert' | 'create' | 'update') => {
     const res = await fetch(url, {
       method: 'PATCH',
       headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
@@ -73,15 +78,21 @@ export async function writeUptimeStore(store: UptimeStore): Promise<{ ok: boolea
   };
 
   try {
-    const first = await send('upsert');
-    if (first.ok) return { ok: true };
-    // Item belum ada: Vercel menolak upsert untuk key baru -> buat dulu.
-    if (/not found/i.test(first.error || '')) {
-      const created = await send('create');
-      if (created.ok) return { ok: true };
-      return created;
+    let lastError = 'unknown';
+    for (const endpoint of urls) {
+      const url = endpoint;
+      const first = await sendWith(url, 'upsert');
+      if (first.ok) return { ok: true };
+      lastError = first.error || lastError;
+      // Item belum ada: buat dulu.
+      if (/not found/i.test(first.error || '')) {
+        const created = await sendWith(url, 'create');
+        if (created.ok) return { ok: true };
+        lastError = created.error || lastError;
+      }
+      // permission/404 pada endpoint ini -> coba endpoint lain
     }
-    return first;
+    return { ok: false, error: lastError };
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : 'unknown' };
   }
