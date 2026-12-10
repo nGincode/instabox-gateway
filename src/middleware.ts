@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { get } from '@vercel/global-config';
 import { SESSION_COOKIE_NAME, verifySessionToken } from '@/lib/auth';
 
 export async function middleware(req: NextRequest): Promise<NextResponse> {
@@ -6,6 +7,12 @@ export async function middleware(req: NextRequest): Promise<NextResponse> {
 
   if (pathname.startsWith('/login') || pathname.startsWith('/_next') || pathname === '/favicon.ico') {
     return NextResponse.next();
+  }
+
+  // Global Config (dulu Edge Config): flag/teks bisa diubah tanpa redeploy.
+  if (pathname === '/welcome') {
+    const greeting = await get('greeting').catch(() => null);
+    return NextResponse.json(greeting ?? { greeting: 'hello world' });
   }
 
   // Izinkan panggilan API eksternal jika membawa header x-instabox-secret yang valid
