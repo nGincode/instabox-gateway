@@ -80,17 +80,14 @@ export async function writeUptimeStore(store: UptimeStore): Promise<{ ok: boolea
   try {
     let lastError = 'unknown';
     for (const endpoint of urls) {
-      const url = endpoint;
-      const first = await sendWith(url, 'upsert');
-      if (first.ok) return { ok: true };
-      lastError = first.error || lastError;
-      // Item belum ada: buat dulu.
-      if (/not found/i.test(first.error || '')) {
-        const created = await sendWith(url, 'create');
-        if (created.ok) return { ok: true };
-        lastError = created.error || lastError;
+      // Item biasanya sudah ada (kita pre-create) -> update paling aman untuk token terbatas.
+      for (const op of ['update', 'upsert', 'create'] as const) {
+        const r = await sendWith(endpoint, op);
+        if (r.ok) return { ok: true };
+        lastError = r.error || lastError;
+        // "not found" pada update -> coba create/upsert; selain itu lanjut coba op lain/endpoint lain.
+        if (!/not found|permission|unauthorized|forbidden/i.test(r.error || '')) break;
       }
-      // permission/404 pada endpoint ini -> coba endpoint lain
     }
     return { ok: false, error: lastError };
   } catch (err) {
