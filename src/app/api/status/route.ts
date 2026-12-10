@@ -2,6 +2,7 @@ import { NextResponse } from 'next/server';
 import { checkAllNodesHealth } from '@/lib/instabox';
 import { getRotationPlan, formatMinutes } from '@/lib/rotation';
 import { readUptimeStore } from '@/lib/uptime-store';
+import { analyzeUptime } from '@/lib/uptime-report';
 
 export const dynamic = 'force-dynamic';
 
@@ -17,7 +18,10 @@ export async function GET(): Promise<NextResponse> {
     return record ? { ...node, storedAliveMinutes: record.aliveMinutes } : node;
   });
 
+  const analytics = analyzeUptime(nodes, store);
+
   return NextResponse.json({
+    analytics,
     totalNodes: nodes.length,
     onlineNodes: nodes.filter((n) => n.online).length,
     rotation: {

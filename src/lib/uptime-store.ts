@@ -6,6 +6,11 @@ export interface UptimeNodeRecord {
   aliveMinutes: number;
   lastSeenAt: number | null;
   lastRefreshAt: number | null;
+  /** Berapa kali cron melihat node ini (total & saat running). */
+  ticks?: number;
+  runningTicks?: number;
+  /** Berapa kali sesi di-refresh (suspend+resume) hari ini. */
+  refreshCount?: number;
 }
 
 export interface UptimeStore {
@@ -54,20 +59,29 @@ export async function writeUptimeStore(store: UptimeStore): Promise<{ ok: boolea
   const teamId = process.env.VERCEL_TEAM_ID;
   const url = `https://api.vercel.com/v1/global-config/${encodeURIComponent(configId)}/items${teamId ? `?teamId=${encodeURIComponent(teamId)}` : ''}`;
 
-  try {
+  const send = async (operation: 'upsert' | 'create' | 'update') => {
     const res = await fetch(url, {
       method: 'PATCH',
       headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        items: [{ operation: 'upsert', key: UPTIME_KEY, value: store, description: 'Uptime harian InstaBox (ditulis /api/cron)' }],
+        items: [{ operation, key: UPTIME_KEY, value: store, description: 'Uptime harian InstaBox (ditulis /api/cron)' }],
       }),
       cache: 'no-store',
     });
-    if (!res.ok) {
-      const json = (await res.json().catch(() => ({}))) as { error?: { message?: string } };
-      return { ok: false, error: json?.error?.message || `HTTP ${res.status}` };
+    const json = (await res.json().catch(() => ({}))) as { error?: { message?: string } };
+    return { ok: res.ok, error: res.ok ? undefined : json?.error?.message || `HTTP ${res.status}` };
+  };
+
+  try {
+    const first = await send('upsert');
+    if (first.ok) return { ok: true };
+    // Item belum ada: Vercel menolak upsert untuk key baru -> buat dulu.
+    if (/not found/i.test(first.error || '')) {
+      const created = await send('create');
+      if (created.ok) return { ok: true };
+      return created;
     }
-    return { ok: true };
+    return first;
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : 'unknown' };
   }

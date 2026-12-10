@@ -137,10 +137,13 @@ async function runCron(req: NextRequest): Promise<NextResponse> {
     const machine = machines[i];
     const info = infos[i];
     if (!machine || !info) continue;
-    const record = store.nodes[machine.id] ?? { aliveMinutes: 0, lastSeenAt: null, lastRefreshAt: null };
+    const record =
+      store.nodes[machine.id] ?? { aliveMinutes: 0, lastSeenAt: null, lastRefreshAt: null, ticks: 0, runningTicks: 0, refreshCount: 0 };
+    record.ticks = (record.ticks ?? 0) + 1;
     if (info.ok && info.state === 'running') {
       record.aliveMinutes = Math.min(24 * 60, record.aliveMinutes + tickDelta);
       record.lastSeenAt = now;
+      record.runningTicks = (record.runningTicks ?? 0) + 1;
     }
     store.nodes[machine.id] = record;
   }
@@ -192,7 +195,10 @@ async function runCron(req: NextRequest): Promise<NextResponse> {
       refreshResults.push(resume);
       if (resume.ok) runningCount += 1;
       const record = store.nodes[pick.machine.id];
-      if (record && resume.ok) record.lastRefreshAt = now;
+      if (record && resume.ok) {
+        record.lastRefreshAt = now;
+        record.refreshCount = (record.refreshCount ?? 0) + 1;
+      }
     }
   }
 
