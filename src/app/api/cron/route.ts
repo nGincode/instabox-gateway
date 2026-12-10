@@ -175,11 +175,12 @@ async function runCron(req: NextRequest): Promise<NextResponse> {
       .filter((c) => c.info?.ok && c.info.state === 'running' && c.elapsed !== null && c.elapsed >= c.threshold && !c.recentlyRefreshed)
       .sort((a, b) => (b.elapsed ?? 0) - (a.elapsed ?? 0));
 
-    // Sisakan minimal 2 node hidup: maksimal 2 refresh per tick, 1 per akun.
+    // Sisakan minimal 2 node hidup: maksimal 1 refresh per tick kalau cadangan tipis.
     let runningCount = infos.filter((info) => info.ok && info.state === 'running').length;
     let refreshedThisTick = 0;
     for (const pick of candidates) {
-      if (refreshedThisTick >= 2) break;
+      const maxPerTick = runningCount <= 3 ? 1 : 2;
+      if (refreshedThisTick >= maxPerTick) break;
       if (runningCount <= 2) break;
       const suspend = await act(pick.machine, 'suspend', pick.info?.state);
       refreshResults.push(suspend);
@@ -192,6 +193,21 @@ async function runCron(req: NextRequest): Promise<NextResponse> {
       if (resume.ok) runningCount += 1;
       const record = store.nodes[pick.machine.id];
       if (record && resume.ok) record.lastRefreshAt = now;
+    }
+  }
+
+  // Jaring pengaman: kalau tidak ada satu pun yang running (mis. semua kena
+  // max-run/cooldown), coba hidupkan semua yang bisa; node yang cooldown akan
+  // menolak dengan 409 dan dicoba lagi di tick berikutnya.
+  const runningNow = infos.filter((info) => info.ok && info.state === 'running').length;
+  if (runningNow === 0) {
+    for (let i = 0; i < machines.length; i += 1) {
+      const machine = machines[i];
+      const info = infos[i];
+      if (!machine || !info?.ok) continue;
+      if (info.state === 'suspended' || info.state === 'stopped') {
+        offlineResults.push(await act(machine, info.state === 'stopped' ? 'start' : 'resume', info.state));
+      }
     }
   }
 
@@ -254,6 +270,7 @@ async function runCron(req: NextRequest): Promise<NextResponse> {
     storeSaved: save.ok,
     storeError: save.error,
     refreshedMachineId: refreshResults[0]?.id ?? null,
+    runningCount: runningNow,
     instaboxWake,
   });
 }
