@@ -21,6 +21,42 @@ export interface UptimeStore {
 }
 
 export const UPTIME_KEY = 'uptime';
+export const CRON_LAST_RUN_KEY = 'cron-last-run';
+
+/** Ringkasan run /api/cron terakhir, disimpan supaya bisa dianalisa tanpa akses response body scheduler (cron-job.org gratis). */
+export interface CronLastRun {
+  hitAt: number;
+  durationMs: number;
+  ok: boolean;
+  dayKey: string;
+  mode: string;
+  phase: string;
+  activeIndex: number;
+  activeMachineId: string | null;
+  maxDailyAliveMinutes: number;
+  runningCount: number;
+  refreshedMachineId: string | null;
+  tickDeltaMinutes: number;
+  results: { url: string; ok: boolean; status: number }[];
+  uptime: {
+    id: string;
+    state?: string;
+    running: boolean;
+    aliveMinutesToday: number;
+    aliveToday: string;
+  }[];
+  instaboxWake: {
+    id: string;
+    action: string;
+    ok: boolean;
+    status?: number;
+    state?: string;
+    error?: string;
+  }[];
+  storeSaved: boolean;
+  storeError?: string;
+  storeAttempts?: string[];
+}
 
 export function emptyStore(dayKey: string, mode: RotationMode): UptimeStore {
   return { dayKey, updatedAt: Date.now(), mode, nodes: {} };
@@ -39,6 +75,10 @@ export async function readUptimeStore(): Promise<UptimeStore | null> {
   }
 }
 
+export function globalConfigId(): string | null {
+  return configIdFromConnectionString();
+}
+
 function configIdFromConnectionString(): string | null {
   const raw = process.env.GLOBAL_CONFIG;
   if (!raw) return null;
@@ -50,47 +90,103 @@ function configIdFromConnectionString(): string | null {
   }
 }
 
-/** Tulis ke Global Config via REST API. Butuh VERCEL_API_TOKEN (SDK read-only). */
-export async function writeUptimeStore(store: UptimeStore): Promise<{ ok: boolean; skipped?: boolean; error?: string }> {
-  const token = process.env.VERCEL_API_TOKEN;
+export interface WriteResult {
+  ok: boolean;
+  skipped?: boolean;
+  error?: string;
+  /** Log tiap percobaan tulis: "sumberToken/endpoint/op -> HTTP status pesan". */
+  attempts?: string[];
+}
+
+function tokenCandidates(): { name: string; value: string }[] {
+  const names = ['VERCEL_API_TOKEN', 'VERCEL_TOKEN', 'VERCEL_OIDC_TOKEN'] as const;
+  const seen = new Set<string>();
+  const out: { name: string; value: string }[] = [];
+  for (const name of names) {
+    const value = process.env[name]?.trim();
+    if (value && !seen.has(value)) {
+      seen.add(value);
+      out.push({ name, value });
+    }
+  }
+  return out;
+}
+
+/**
+ * Tulis satu item ke Global Config via REST API (SDK hanya read).
+ * Butuh token Vercel API yang scoped ke team pemilik config.
+ * Mencoba beberapa sumber token × endpoint × operation, semua dicatat di attempts.
+ */
+export async function writeGlobalConfigItem(
+  key: string,
+  value: unknown,
+  description: string,
+): Promise<WriteResult> {
   const configId = configIdFromConnectionString();
-  if (!token || !configId) return { ok: false, skipped: true, error: 'VERCEL_API_TOKEN/GLOBAL_CONFIG belum ada' };
+  const tokens = tokenCandidates();
+  if (!configId) return { ok: false, skipped: true, error: 'GLOBAL_CONFIG belum ada', attempts: [] };
+  if (tokens.length === 0) {
+    return { ok: false, skipped: true, error: 'VERCEL_API_TOKEN/VERCEL_TOKEN/VERCEL_OIDC_TOKEN belum ada', attempts: [] };
+  }
 
   const teamId = process.env.VERCEL_TEAM_ID;
   const q = teamId ? `?teamId=${encodeURIComponent(teamId)}` : '';
-  // Coba endpoint global-config lalu edge-config (Global Config = Edge Config di baliknya).
-  const urls = [
-    `https://api.vercel.com/v1/global-config/${encodeURIComponent(configId)}/items${q}`,
-    `https://api.vercel.com/v1/edge-config/${encodeURIComponent(configId)}/items${q}`,
-  ];
+  const bases = ['global-config', 'edge-config'] as const;
+  const ops = ['update', 'upsert'] as const;
 
-  const sendWith = async (url: string, operation: 'upsert' | 'create' | 'update') => {
-    const res = await fetch(url, {
-      method: 'PATCH',
-      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        items: [{ operation, key: UPTIME_KEY, value: store, description: 'Uptime harian InstaBox (ditulis /api/cron)' }],
-      }),
-      cache: 'no-store',
-    });
-    const json = (await res.json().catch(() => ({}))) as { error?: { message?: string } };
-    return { ok: res.ok, error: res.ok ? undefined : json?.error?.message || `HTTP ${res.status}` };
-  };
+  const attempts: string[] = [];
+  let lastError = 'unknown';
 
-  try {
-    let lastError = 'unknown';
-    for (const endpoint of urls) {
-      // Item biasanya sudah ada (kita pre-create) -> update paling aman untuk token terbatas.
-      for (const op of ['update', 'upsert', 'create'] as const) {
-        const r = await sendWith(endpoint, op);
-        if (r.ok) return { ok: true };
-        lastError = r.error || lastError;
-        // "not found" pada update -> coba create/upsert; selain itu lanjut coba op lain/endpoint lain.
-        if (!/not found|permission|unauthorized|forbidden/i.test(r.error || '')) break;
+  for (const { name, value: token } of tokens) {
+    for (const base of bases) {
+      for (const op of ops) {
+        const label = `${name}/${base}/${op}`;
+        try {
+          const res = await fetch(
+            `https://api.vercel.com/v1/${base}/${encodeURIComponent(configId)}/items${q}`,
+            {
+              method: 'PATCH',
+              headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+              body: JSON.stringify({ items: [{ operation: op, key, value, description }] }),
+              cache: 'no-store',
+              signal: AbortSignal.timeout(10000),
+            },
+          );
+          const json = (await res.json().catch(() => ({}))) as {
+            error?: { code?: string; message?: string };
+          };
+          const msg = res.ok ? 'ok' : json?.error?.message || json?.error?.code || `HTTP ${res.status}`;
+          attempts.push(`${label} -> HTTP ${res.status} ${msg}`.slice(0, 220));
+          if (res.ok) return { ok: true, attempts };
+          lastError = `${label}: HTTP ${res.status} ${msg}`;
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : 'unknown';
+          attempts.push(`${label} -> ERR ${msg}`.slice(0, 220));
+          lastError = `${label}: ${msg}`;
+        }
       }
     }
-    return { ok: false, error: lastError };
-  } catch (err) {
-    return { ok: false, error: err instanceof Error ? err.message : 'unknown' };
   }
+  return { ok: false, error: lastError, attempts };
+}
+
+export async function writeUptimeStore(store: UptimeStore): Promise<WriteResult> {
+  return writeGlobalConfigItem(UPTIME_KEY, store, 'Uptime harian InstaBox (ditulis /api/cron)');
+}
+
+/** Baca ringkasan run cron terakhir dari Global Config (SDK read, tanpa token API). */
+export async function readCronLastRun(): Promise<CronLastRun | null> {
+  try {
+    const value = await get<CronLastRun>(CRON_LAST_RUN_KEY);
+    if (!value || typeof value !== 'object' || typeof value.hitAt !== 'number') {
+      return null;
+    }
+    return value;
+  } catch {
+    return null;
+  }
+}
+
+export async function writeCronLastRun(run: CronLastRun): Promise<WriteResult> {
+  return writeGlobalConfigItem(CRON_LAST_RUN_KEY, run, 'Ringkasan run terakhir /api/cron (untuk analisa)');
 }

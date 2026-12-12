@@ -21,7 +21,7 @@ export async function middleware(req: NextRequest): Promise<NextResponse> {
     return NextResponse.next();
   }
 
-  // Izinkan cron eksternal (GitHub Actions) dengan Bearer CRON_SECRET
+  // Izinkan cron eksternal (cron-job.org) dengan Bearer CRON_SECRET
   if (pathname === '/api/cron') {
     const cronSecret = process.env.CRON_SECRET;
     const auth = req.headers.get('authorization');

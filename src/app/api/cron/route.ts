@@ -1,7 +1,14 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getWakeTargets } from '@/lib/instabox-control';
 import { getRotationPlan, getNodeAliveMinutes, formatMinutes } from '@/lib/rotation';
-import { readUptimeStore, writeUptimeStore, emptyStore, type UptimeStore } from '@/lib/uptime-store';
+import {
+  readUptimeStore,
+  writeUptimeStore,
+  writeCronLastRun,
+  emptyStore,
+  type CronLastRun,
+  type UptimeStore,
+} from '@/lib/uptime-store';
 
 export const dynamic = 'force-dynamic';
 export const maxDuration = 60;
@@ -105,6 +112,7 @@ function elapsedMinutes(sinceIso?: string | null): number | null {
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 async function runCron(req: NextRequest): Promise<NextResponse> {
+  const startedAt = Date.now();
   const authHeader = req.headers.get('authorization');
   const cronSecret = process.env.CRON_SECRET;
   if (cronSecret && authHeader !== `Bearer ${cronSecret}`) {
@@ -260,7 +268,7 @@ async function runCron(req: NextRequest): Promise<NextResponse> {
     };
   });
 
-  return NextResponse.json({
+  const payload = {
     hitAt: now,
     ok: results.some((r) => r.ok),
     dayKey: plan.dayKey,
@@ -275,9 +283,50 @@ async function runCron(req: NextRequest): Promise<NextResponse> {
     uptime,
     storeSaved: save.ok,
     storeError: save.error,
+    storeAttempts: save.attempts,
     refreshedMachineId: refreshResults[0]?.id ?? null,
     runningCount: runningNow,
     instaboxWake,
+  };
+
+  // Simpan ringkasan run ini ke Global Config (key: cron-last-run) supaya
+  // run terakhir bisa dibaca dari /api/status — scheduler gratis (cron-job.org)
+  // tidak menampilkan response body.
+  const durationMs = Date.now() - startedAt;
+  const lastRun: CronLastRun = {
+    hitAt: payload.hitAt,
+    durationMs,
+    ok: payload.ok,
+    dayKey: payload.dayKey,
+    mode: payload.mode,
+    phase: payload.phase,
+    activeIndex: payload.activeIndex,
+    activeMachineId: payload.activeMachineId,
+    maxDailyAliveMinutes: payload.maxDailyAliveMinutes,
+    runningCount: payload.runningCount,
+    refreshedMachineId: payload.refreshedMachineId,
+    tickDeltaMinutes: tickDelta,
+    results: payload.results,
+    uptime: payload.uptime.map((u) => ({
+      id: u.id,
+      state: u.state,
+      running: u.running,
+      aliveMinutesToday: u.aliveMinutesToday,
+      aliveToday: u.aliveToday,
+    })),
+    instaboxWake: payload.instaboxWake,
+    storeSaved: payload.storeSaved,
+    storeError: payload.storeError,
+    storeAttempts: payload.storeAttempts,
+  };
+  const lastSave = await writeCronLastRun(lastRun);
+
+  return NextResponse.json({
+    ...payload,
+    durationMs: Date.now() - startedAt,
+    lastRunSaved: lastSave.ok,
+    lastRunError: lastSave.error,
+    lastRunAttempts: lastSave.attempts,
   });
 }
 
