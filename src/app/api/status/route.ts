@@ -38,7 +38,6 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
       results: [],
       uptime: [],
       instaboxWake: [],
-      storeSaved: false,
     } as unknown as CronLastRun;
     const r = await writeCronLastRun(cronLastRun ?? stub);
     writeProbe = { ok: r.ok, skipped: r.skipped, error: r.error, attempts: r.attempts };

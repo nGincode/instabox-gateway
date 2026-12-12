@@ -3,11 +3,12 @@ import { getWakeTargets } from '@/lib/instabox-control';
 import { getRotationPlan, getNodeAliveMinutes, formatMinutes } from '@/lib/rotation';
 import {
   readUptimeStore,
-  writeUptimeStore,
-  writeCronLastRun,
+  readCronLastRun,
+  writeCronRunCombined,
   emptyStore,
   type CronLastRun,
   type UptimeStore,
+  type WriteResult,
 } from '@/lib/uptime-store';
 
 export const dynamic = 'force-dynamic';
@@ -131,12 +132,14 @@ async function runCron(req: NextRequest): Promise<NextResponse> {
 
   // ==== data uptime persisten (Global Config) ====
   const previous = await readUptimeStore();
+  const prevLastRun = await readCronLastRun();
   const store: UptimeStore =
     previous && previous.dayKey === plan.dayKey ? previous : emptyStore(plan.dayKey, plan.mode);
   store.updatedAt = previous?.dayKey === plan.dayKey ? previous.updatedAt : now;
   store.mode = plan.mode;
 
-  const tickDelta = Math.min(30, Math.max(0, Math.floor((now - store.updatedAt) / 60000)));
+  const prevUpdatedAt = store.updatedAt;
+  const gapMinutes = Math.min(600, Math.max(0, Math.floor((now - prevUpdatedAt) / 60000)));
 
   // ==== baca state semua mesin ====
   const infos = await Promise.all(machines.map((machine) => readMachine(machine)));
@@ -149,7 +152,13 @@ async function runCron(req: NextRequest): Promise<NextResponse> {
       store.nodes[machine.id] ?? { aliveMinutes: 0, lastSeenAt: null, lastRefreshAt: null, ticks: 0, runningTicks: 0, refreshCount: 0 };
     record.ticks = (record.ticks ?? 0) + 1;
     if (info.ok && info.state === 'running') {
-      record.aliveMinutes = Math.min(24 * 60, record.aliveMinutes + tickDelta);
+      // Tulis dibatasi interval (kuota free 250/bulan), jadi gap sejak tulis
+      // terakhir bisa berjam-jam. Kalau node tercatat running di tulis
+      // terakhir, kreditkan gap penuh (maks 600m); selain itu maks 30m.
+      const wasRunningAtPersist =
+        record.lastSeenAt !== null && record.lastSeenAt >= prevUpdatedAt - 1000;
+      const credit = wasRunningAtPersist ? gapMinutes : Math.min(30, gapMinutes);
+      record.aliveMinutes = Math.min(24 * 60, record.aliveMinutes + credit);
       record.lastSeenAt = now;
       record.runningTicks = (record.runningTicks ?? 0) + 1;
     }
@@ -250,10 +259,6 @@ async function runCron(req: NextRequest): Promise<NextResponse> {
     })
   );
 
-  // ==== simpan data uptime ====
-  store.updatedAt = now;
-  const save = await writeUptimeStore(store);
-
   const uptime = machines.map((machine, index) => {
     const record = store.nodes[machine.id];
     const aliveMinutes = record?.aliveMinutes ?? getNodeAliveMinutes(plan, index);
@@ -268,6 +273,67 @@ async function runCron(req: NextRequest): Promise<NextResponse> {
     };
   });
 
+  const durationMs = Date.now() - startedAt;
+
+  // Ringkasan run ini disimpan ke Global Config (key: cron-last-run) supaya
+  // run terakhir terbaca dari /api/status — scheduler gratis (cron-job.org)
+  // tidak menampilkan response body.
+  const lastRun: CronLastRun = {
+    hitAt: now,
+    durationMs,
+    ok: results.some((r) => r.ok),
+    dayKey: plan.dayKey,
+    mode: plan.mode,
+    phase: plan.phase,
+    activeIndex: plan.activeIndex,
+    activeMachineId: plan.activeIndex >= 0 ? machines[plan.activeIndex]?.id ?? null : null,
+    maxDailyAliveMinutes: plan.maxDailyAliveMinutes,
+    runningCount: runningNow,
+    refreshedMachineId: refreshResults[0]?.id ?? null,
+    tickDeltaMinutes: gapMinutes,
+    results,
+    uptime: uptime.map((u) => ({
+      id: u.id,
+      state: u.state,
+      running: u.running,
+      aliveMinutesToday: u.aliveMinutesToday,
+      aliveToday: u.aliveToday,
+    })),
+    instaboxWake,
+  };
+
+  // ==== simpan data uptime + ringkasan run (satu PATCH gabungan) ====
+  // Kuota tulis Global Config free hanya 250/bulan: tulis dibatasi interval
+  // (default 4 jam ≈ 6×/hari) dan hanya pada tick pertama tiap bucket
+  // interval, supaya kegagalan (mis. HTTP 429 kuota habis) tidak membakar
+  // attempt di setiap tick 10 menit.
+  const writeIntervalMinutes = Math.min(
+    1440,
+    Math.max(60, Number(process.env.INSTABOX_CRON_WRITE_INTERVAL_MINUTES || '240') || 240),
+  );
+  const writeIntervalMs = writeIntervalMinutes * 60000;
+  const lastPersistedAt =
+    prevLastRun?.hitAt ?? (previous?.dayKey === plan.dayKey ? prevUpdatedAt : 0);
+  const bucketStart = Math.floor(now / writeIntervalMs) * writeIntervalMs;
+  const inWriteWindow = now - bucketStart < 12 * 60000;
+  const isWriteDue = now - lastPersistedAt >= writeIntervalMs;
+  const shouldWrite = isWriteDue && inWriteWindow;
+
+  let save: WriteResult;
+  if (shouldWrite) {
+    store.updatedAt = now;
+    save = await writeCronRunCombined(store, lastRun);
+  } else {
+    save = {
+      ok: false,
+      skipped: true,
+      error: isWriteDue
+        ? 'menunggu bucket interval tulis berikutnya'
+        : `tulis berikutnya setelah ${new Date(lastPersistedAt + writeIntervalMs).toISOString()}`,
+      attempts: [],
+    };
+  }
+
   const payload = {
     hitAt: now,
     ok: results.some((r) => r.ok),
@@ -276,57 +342,29 @@ async function runCron(req: NextRequest): Promise<NextResponse> {
     mode: plan.mode,
     phase: plan.phase,
     activeIndex: plan.activeIndex,
-    activeMachineId: plan.activeIndex >= 0 ? machines[plan.activeIndex]?.id ?? null : null,
+    activeMachineId: lastRun.activeMachineId,
     maxDailyAliveMinutes: plan.maxDailyAliveMinutes,
     maxDailyAlive: formatMinutes(plan.maxDailyAliveMinutes),
     results,
     uptime,
     storeSaved: save.ok,
+    storeSkipped: save.skipped ?? false,
     storeError: save.error,
     storeAttempts: save.attempts,
+    storeWriteIntervalMinutes: writeIntervalMinutes,
+    storeWriteDue: shouldWrite,
     refreshedMachineId: refreshResults[0]?.id ?? null,
     runningCount: runningNow,
     instaboxWake,
+    durationMs: Date.now() - startedAt,
   };
-
-  // Simpan ringkasan run ini ke Global Config (key: cron-last-run) supaya
-  // run terakhir bisa dibaca dari /api/status — scheduler gratis (cron-job.org)
-  // tidak menampilkan response body.
-  const durationMs = Date.now() - startedAt;
-  const lastRun: CronLastRun = {
-    hitAt: payload.hitAt,
-    durationMs,
-    ok: payload.ok,
-    dayKey: payload.dayKey,
-    mode: payload.mode,
-    phase: payload.phase,
-    activeIndex: payload.activeIndex,
-    activeMachineId: payload.activeMachineId,
-    maxDailyAliveMinutes: payload.maxDailyAliveMinutes,
-    runningCount: payload.runningCount,
-    refreshedMachineId: payload.refreshedMachineId,
-    tickDeltaMinutes: tickDelta,
-    results: payload.results,
-    uptime: payload.uptime.map((u) => ({
-      id: u.id,
-      state: u.state,
-      running: u.running,
-      aliveMinutesToday: u.aliveMinutesToday,
-      aliveToday: u.aliveToday,
-    })),
-    instaboxWake: payload.instaboxWake,
-    storeSaved: payload.storeSaved,
-    storeError: payload.storeError,
-    storeAttempts: payload.storeAttempts,
-  };
-  const lastSave = await writeCronLastRun(lastRun);
 
   return NextResponse.json({
     ...payload,
-    durationMs: Date.now() - startedAt,
-    lastRunSaved: lastSave.ok,
-    lastRunError: lastSave.error,
-    lastRunAttempts: lastSave.attempts,
+    // combined write: uptime + cron-last-run tersimpan bersamaan atau tidak sama sekali
+    lastRunSaved: save.ok,
+    lastRunError: save.error,
+    lastRunAttempts: save.attempts,
   });
 }
 

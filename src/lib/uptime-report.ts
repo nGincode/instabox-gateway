@@ -54,7 +54,19 @@ export function analyzeUptime(nodes: NodeHealthStatus[], store: UptimeStore | nu
   const plan = getRotationPlan(nodes.length);
   const targetMinutes = plan.maxDailyAliveMinutes;
   const elapsedMinutes = plan.minutesSinceMidnight;
-  const cronFreshMinutes = store ? Math.max(0, Math.floor((Date.now() - store.updatedAt) / 60000)) : null;
+  // "Kesegaran cron" = hit keepalive terakhir ke node (lastHitAt dari /health),
+  // bukan umur store. Store sengaja ditulis dibatasi interval (kuota Global
+  // Config free 250/bulan), jadi umur store bisa berjam-jam walau scheduler
+  // sehat — yang membuktikan scheduler hidup adalah hit node terbaru.
+  const storeAgeMinutes = store ? Math.max(0, Math.floor((Date.now() - store.updatedAt) / 60000)) : null;
+  const nodeHitAges = nodes
+    .map((n) => n.lastHitMinutesAgo)
+    .filter((v): v is number => typeof v === 'number');
+  const nodeHitAgeMinutes = nodeHitAges.length > 0 ? Math.min(...nodeHitAges) : null;
+  const cronFreshMinutes =
+    storeAgeMinutes !== null && nodeHitAgeMinutes !== null
+      ? Math.min(storeAgeMinutes, nodeHitAgeMinutes)
+      : (storeAgeMinutes ?? nodeHitAgeMinutes);
 
   const perNode = nodes.map((node): NodeUptimeAnalytics => {
     const machineId = machineIdFromUrl(node.url);
