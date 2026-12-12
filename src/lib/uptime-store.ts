@@ -126,8 +126,23 @@ function ensureTursoTable(): Promise<void> {
 async function tursoGet<T>(key: string): Promise<T | null> {
   const client = getTursoClient();
   if (!client) return null;
-  await ensureTursoTable();
-  const res = await client.execute({ sql: 'SELECT value FROM kv WHERE key = ?', args: [key] });
+  let res: Awaited<ReturnType<typeof client.execute>>;
+  try {
+    await ensureTursoTable();
+    res = await client.execute({ sql: 'SELECT value FROM kv WHERE key = ?', args: [key] });
+  } catch (firstErr) {
+    // Read Turso sesaat bisa gagal (cold start/TLS/network). Retry sekali
+    // sebelum caller jatuh ke Global Config basi — terbukti terjadi di prod
+    // (tick membaca seed 05:20 walau Turso sebenarnya punya data segar).
+    tursoReady = null;
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    try {
+      await ensureTursoTable();
+      res = await client.execute({ sql: 'SELECT value FROM kv WHERE key = ?', args: [key] });
+    } catch {
+      throw firstErr;
+    }
+  }
   const raw = res.rows[0]?.value;
   if (typeof raw !== 'string' || !raw) return null;
   try {
