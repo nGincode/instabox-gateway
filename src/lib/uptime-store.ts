@@ -123,26 +123,37 @@ function ensureTursoTable(): Promise<void> {
   return tursoReady;
 }
 
+const TURSO_BACKOFF_MS = [400, 1200];
+
+/**
+ * Jalankan operasi Turso dengan retry (maks 3 percobaan, backoff 400/1200ms).
+ * Terbukti di prod: panggilan pertama dari instance dingin sesaat gagal
+ * (cold start/TLS/network) — tanpa retry tick jatuh ke seed Global Config
+ * basi. ensureTursoTable di-reset tiap kegagalan agar batch CREATE diulang.
+ */
+async function withTursoRetry<T>(fn: () => Promise<T>): Promise<T> {
+  let lastErr: unknown;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try {
+      await ensureTursoTable();
+      return await fn();
+    } catch (err) {
+      lastErr = err;
+      tursoReady = null;
+      if (attempt < TURSO_BACKOFF_MS.length) {
+        await new Promise((resolve) => setTimeout(resolve, TURSO_BACKOFF_MS[attempt]));
+      }
+    }
+  }
+  throw lastErr;
+}
+
 async function tursoGet<T>(key: string): Promise<T | null> {
   const client = getTursoClient();
   if (!client) return null;
-  let res: Awaited<ReturnType<typeof client.execute>>;
-  try {
-    await ensureTursoTable();
-    res = await client.execute({ sql: 'SELECT value FROM kv WHERE key = ?', args: [key] });
-  } catch (firstErr) {
-    // Read Turso sesaat bisa gagal (cold start/TLS/network). Retry sekali
-    // sebelum caller jatuh ke Global Config basi — terbukti terjadi di prod
-    // (tick membaca seed 05:20 walau Turso sebenarnya punya data segar).
-    tursoReady = null;
-    await new Promise((resolve) => setTimeout(resolve, 400));
-    try {
-      await ensureTursoTable();
-      res = await client.execute({ sql: 'SELECT value FROM kv WHERE key = ?', args: [key] });
-    } catch {
-      throw firstErr;
-    }
-  }
+  const res = await withTursoRetry(() =>
+    client.execute({ sql: 'SELECT value FROM kv WHERE key = ?', args: [key] }),
+  );
   const raw = res.rows[0]?.value;
   if (typeof raw !== 'string' || !raw) return null;
   try {
@@ -157,14 +168,15 @@ async function tursoSetItems(items: { key: string; value: unknown }[]): Promise<
   if (!client) return { ok: false, skipped: true, error: 'TURSO_DATABASE_URL/TURSO_AUTH_TOKEN belum ada', attempts: [] };
   const attempts: string[] = [];
   try {
-    await ensureTursoTable();
     const now = Date.now();
-    await client.batch(
-      items.map((item) => ({
-        sql: 'INSERT INTO kv (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at',
-        args: [item.key, JSON.stringify(item.value), now],
-      })),
-      'write',
+    await withTursoRetry(() =>
+      client.batch(
+        items.map((item) => ({
+          sql: 'INSERT INTO kv (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at',
+          args: [item.key, JSON.stringify(item.value), now],
+        })),
+        'write',
+      ),
     );
     attempts.push(`turso/write -> ok (${items.map((i) => i.key).join(',')})`);
     return { ok: true, attempts };
