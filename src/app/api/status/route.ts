@@ -1,17 +1,49 @@
-import { NextResponse } from 'next/server';
+import { NextRequest, NextResponse } from 'next/server';
 import { checkAllNodesHealth } from '@/lib/instabox';
 import { getRotationPlan, formatMinutes } from '@/lib/rotation';
-import { readUptimeStore, readCronLastRun, globalConfigId } from '@/lib/uptime-store';
+import {
+  readUptimeStore,
+  readCronLastRun,
+  writeCronLastRun,
+  globalConfigId,
+  type CronLastRun,
+} from '@/lib/uptime-store';
 import { analyzeUptime } from '@/lib/uptime-report';
 
 export const dynamic = 'force-dynamic';
 
-export async function GET(): Promise<NextResponse> {
-  const [nodes, store, cronLastRun] = await Promise.all([
-    checkAllNodesHealth(),
-    readUptimeStore(),
-    readCronLastRun(),
-  ]);
+export async function GET(req: NextRequest): Promise<NextResponse> {
+  const [nodes, store] = await Promise.all([checkAllNodesHealth(), readUptimeStore()]);
+  let cronLastRun = await readCronLastRun();
+
+  // Probe tulis (hanya dengan auth middleware yang sama): tulis balik nilai
+  // cron-last-run yang ada (atau stub kecil) untuk melihat attempt tulis
+  // terbaru secara instan tanpa menunggu scheduler cron-job.org.
+  let writeProbe: { ok: boolean; skipped?: boolean; error?: string; attempts?: string[] } | null = null;
+  if (new URL(req.url).searchParams.get('probe') === '1') {
+    const stub = {
+      hitAt: Date.now(),
+      probe: true,
+      ok: false,
+      dayKey: '',
+      mode: '',
+      phase: '',
+      durationMs: 0,
+      activeIndex: -1,
+      activeMachineId: null,
+      maxDailyAliveMinutes: 0,
+      runningCount: 0,
+      refreshedMachineId: null,
+      tickDeltaMinutes: 0,
+      results: [],
+      uptime: [],
+      instaboxWake: [],
+      storeSaved: false,
+    } as unknown as CronLastRun;
+    const r = await writeCronLastRun(cronLastRun ?? stub);
+    writeProbe = { ok: r.ok, skipped: r.skipped, error: r.error, attempts: r.attempts };
+    cronLastRun = await readCronLastRun();
+  }
   const plan = getRotationPlan(nodes.length);
 
   const enriched = nodes.map((node) => {
@@ -33,6 +65,8 @@ export async function GET(): Promise<NextResponse> {
       hasVercelApiToken: Boolean(process.env.VERCEL_API_TOKEN || process.env.VERCEL_TOKEN),
       hasVercelOidcToken: Boolean(process.env.VERCEL_OIDC_TOKEN),
       hasVercelTeamId: Boolean(process.env.VERCEL_TEAM_ID),
+      vercelTeamIdPrefix: process.env.VERCEL_TEAM_ID ? process.env.VERCEL_TEAM_ID.slice(0, 12) : null,
+      writeProbe,
       hasGlobalConfig: Boolean(process.env.GLOBAL_CONFIG),
       hasCronSecret: Boolean(process.env.CRON_SECRET),
       globalConfigIdPrefix: gcId ? gcId.slice(0, 10) : null,

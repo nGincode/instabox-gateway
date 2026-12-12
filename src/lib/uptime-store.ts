@@ -129,8 +129,13 @@ export async function writeGlobalConfigItem(
     return { ok: false, skipped: true, error: 'VERCEL_API_TOKEN/VERCEL_TOKEN/VERCEL_OIDC_TOKEN belum ada', attempts: [] };
   }
 
-  const teamId = process.env.VERCEL_TEAM_ID;
-  const q = teamId ? `?teamId=${encodeURIComponent(teamId)}` : '';
+  const teamId = process.env.VERCEL_TEAM_ID?.trim();
+  // Coba dengan teamId dulu (sesuai docs), lalu tanpa teamId — token personal/team
+  // lain bisa menolak varian yang salah, dan errornya harus terlihat di attempts.
+  const queries = [
+    ...(teamId ? [{ label: 'teamId', q: `?teamId=${encodeURIComponent(teamId)}` }] : []),
+    { label: 'noTeam', q: '' },
+  ];
   const bases = ['global-config', 'edge-config'] as const;
   const ops = ['update', 'upsert'] as const;
 
@@ -138,31 +143,33 @@ export async function writeGlobalConfigItem(
   let lastError = 'unknown';
 
   for (const { name, value: token } of tokens) {
-    for (const base of bases) {
-      for (const op of ops) {
-        const label = `${name}/${base}/${op}`;
-        try {
-          const res = await fetch(
-            `https://api.vercel.com/v1/${base}/${encodeURIComponent(configId)}/items${q}`,
-            {
-              method: 'PATCH',
-              headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-              body: JSON.stringify({ items: [{ operation: op, key, value, description }] }),
-              cache: 'no-store',
-              signal: AbortSignal.timeout(10000),
-            },
-          );
-          const json = (await res.json().catch(() => ({}))) as {
-            error?: { code?: string; message?: string };
-          };
-          const msg = res.ok ? 'ok' : json?.error?.message || json?.error?.code || `HTTP ${res.status}`;
-          attempts.push(`${label} -> HTTP ${res.status} ${msg}`.slice(0, 220));
-          if (res.ok) return { ok: true, attempts };
-          lastError = `${label}: HTTP ${res.status} ${msg}`;
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : 'unknown';
-          attempts.push(`${label} -> ERR ${msg}`.slice(0, 220));
-          lastError = `${label}: ${msg}`;
+    for (const { label: qLabel, q } of queries) {
+      for (const base of bases) {
+        for (const op of ops) {
+          const label = `${name}/${qLabel}/${base}/${op}`;
+          try {
+            const res = await fetch(
+              `https://api.vercel.com/v1/${base}/${encodeURIComponent(configId)}/items${q}`,
+              {
+                method: 'PATCH',
+                headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+                body: JSON.stringify({ items: [{ operation: op, key, value, description }] }),
+                cache: 'no-store',
+                signal: AbortSignal.timeout(10000),
+              },
+            );
+            const json = (await res.json().catch(() => ({}))) as {
+              error?: { code?: string; message?: string };
+            };
+            const msg = res.ok ? 'ok' : json?.error?.message || json?.error?.code || `HTTP ${res.status}`;
+            attempts.push(`${label} -> HTTP ${res.status} ${msg}`.slice(0, 220));
+            if (res.ok) return { ok: true, attempts };
+            lastError = `${label}: HTTP ${res.status} ${msg}`;
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : 'unknown';
+            attempts.push(`${label} -> ERR ${msg}`.slice(0, 220));
+            lastError = `${label}: ${msg}`;
+          }
         }
       }
     }
