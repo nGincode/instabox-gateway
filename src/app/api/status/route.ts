@@ -6,6 +6,7 @@ import {
   readCronLastRun,
   writeCronLastRun,
   globalConfigId,
+  tursoConfigured,
   type CronLastRun,
 } from '@/lib/uptime-store';
 import { analyzeUptime } from '@/lib/uptime-report';
@@ -66,6 +67,9 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
       hasVercelTeamId: Boolean(process.env.VERCEL_TEAM_ID),
       vercelTeamIdPrefix: process.env.VERCEL_TEAM_ID ? process.env.VERCEL_TEAM_ID.slice(0, 12) : null,
       writeProbe,
+      hasTurso: tursoConfigured(),
+      hasTursoDatabaseUrl: Boolean(process.env.TURSO_DATABASE_URL),
+      hasTursoAuthToken: Boolean(process.env.TURSO_AUTH_TOKEN),
       hasGlobalConfig: Boolean(process.env.GLOBAL_CONFIG),
       hasCronSecret: Boolean(process.env.CRON_SECRET),
       globalConfigIdPrefix: gcId ? gcId.slice(0, 10) : null,

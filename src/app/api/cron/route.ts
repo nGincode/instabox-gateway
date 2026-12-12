@@ -3,7 +3,6 @@ import { getWakeTargets } from '@/lib/instabox-control';
 import { getRotationPlan, getNodeAliveMinutes, formatMinutes } from '@/lib/rotation';
 import {
   readUptimeStore,
-  readCronLastRun,
   writeCronRunCombined,
   emptyStore,
   type CronLastRun,
@@ -130,9 +129,8 @@ async function runCron(req: NextRequest): Promise<NextResponse> {
   const plan = getRotationPlan(machines.length);
   const now = Date.now();
 
-  // ==== data uptime persisten (Global Config) ====
+  // ==== data uptime persisten (Turso, fallback Global Config) ====
   const previous = await readUptimeStore();
-  const prevLastRun = await readCronLastRun();
   const store: UptimeStore =
     previous && previous.dayKey === plan.dayKey ? previous : emptyStore(plan.dayKey, plan.mode);
   store.updatedAt = previous?.dayKey === plan.dayKey ? previous.updatedAt : now;
@@ -152,12 +150,9 @@ async function runCron(req: NextRequest): Promise<NextResponse> {
       store.nodes[machine.id] ?? { aliveMinutes: 0, lastSeenAt: null, lastRefreshAt: null, ticks: 0, runningTicks: 0, refreshCount: 0 };
     record.ticks = (record.ticks ?? 0) + 1;
     if (info.ok && info.state === 'running') {
-      // Tulis dibatasi interval (kuota free 250/bulan), jadi gap sejak tulis
-      // terakhir bisa berjam-jam. Kalau node tercatat running di tulis
-      // terakhir, kreditkan gap penuh (maks 600m); selain itu maks 30m.
-      const wasRunningAtPersist =
-        record.lastSeenAt !== null && record.lastSeenAt >= prevUpdatedAt - 1000;
-      const credit = wasRunningAtPersist ? gapMinutes : Math.min(30, gapMinutes);
+      // Tulis tiap tick (Turso), jadi gap ≈ interval scheduler (±10m).
+      // Batasi kredit 30m supaya tick yang hilang tidak over-credit.
+      const credit = Math.min(30, gapMinutes);
       record.aliveMinutes = Math.min(24 * 60, record.aliveMinutes + credit);
       record.lastSeenAt = now;
       record.runningTicks = (record.runningTicks ?? 0) + 1;
@@ -275,7 +270,7 @@ async function runCron(req: NextRequest): Promise<NextResponse> {
 
   const durationMs = Date.now() - startedAt;
 
-  // Ringkasan run ini disimpan ke Global Config (key: cron-last-run) supaya
+  // Ringkasan run ini disimpan ke Turso (key: cron-last-run) supaya
   // run terakhir terbaca dari /api/status — scheduler gratis (cron-job.org)
   // tidak menampilkan response body.
   const lastRun: CronLastRun = {
@@ -302,37 +297,12 @@ async function runCron(req: NextRequest): Promise<NextResponse> {
     instaboxWake,
   };
 
-  // ==== simpan data uptime + ringkasan run (satu PATCH gabungan) ====
-  // Kuota tulis Global Config free hanya 250/bulan: tulis dibatasi interval
-  // (default 4 jam ≈ 6×/hari) dan hanya pada tick pertama tiap bucket
-  // interval, supaya kegagalan (mis. HTTP 429 kuota habis) tidak membakar
-  // attempt di setiap tick 10 menit.
-  const writeIntervalMinutes = Math.min(
-    1440,
-    Math.max(60, Number(process.env.INSTABOX_CRON_WRITE_INTERVAL_MINUTES || '240') || 240),
-  );
-  const writeIntervalMs = writeIntervalMinutes * 60000;
-  const lastPersistedAt =
-    prevLastRun?.hitAt ?? (previous?.dayKey === plan.dayKey ? prevUpdatedAt : 0);
-  const bucketStart = Math.floor(now / writeIntervalMs) * writeIntervalMs;
-  const inWriteWindow = now - bucketStart < 12 * 60000;
-  const isWriteDue = now - lastPersistedAt >= writeIntervalMs;
-  const shouldWrite = isWriteDue && inWriteWindow;
-
-  let save: WriteResult;
-  if (shouldWrite) {
-    store.updatedAt = now;
-    save = await writeCronRunCombined(store, lastRun);
-  } else {
-    save = {
-      ok: false,
-      skipped: true,
-      error: isWriteDue
-        ? 'menunggu bucket interval tulis berikutnya'
-        : `tulis berikutnya setelah ${new Date(lastPersistedAt + writeIntervalMs).toISOString()}`,
-      attempts: [],
-    };
-  }
+  // ==== simpan data uptime + ringkasan run (satu batch Turso) ====
+  // Turso free tier: 10 juta rows written/bulan — tulis tiap tick aman
+  // (~4.300 writes/bulan untuk interval 10 menit). Tidak ada throttle lagi;
+  // throttle lama (4 jam, era kuota Global Config 250 writes/bulan) dicabut.
+  store.updatedAt = now;
+  const save: WriteResult = await writeCronRunCombined(store, lastRun);
 
   const payload = {
     hitAt: now,
@@ -351,8 +321,9 @@ async function runCron(req: NextRequest): Promise<NextResponse> {
     storeSkipped: save.skipped ?? false,
     storeError: save.error,
     storeAttempts: save.attempts,
-    storeWriteIntervalMinutes: writeIntervalMinutes,
-    storeWriteDue: shouldWrite,
+    storeBackend: process.env.TURSO_DATABASE_URL ? 'turso' : 'global-config-fallback',
+    storeWriteIntervalMinutes: 0,
+    storeWriteDue: true,
     refreshedMachineId: refreshResults[0]?.id ?? null,
     runningCount: runningNow,
     instaboxWake,

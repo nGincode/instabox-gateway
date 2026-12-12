@@ -1,3 +1,4 @@
+import { createClient, type Client } from '@libsql/client';
 import { get } from '@vercel/global-config';
 import type { RotationMode } from './rotation';
 
@@ -54,26 +55,106 @@ export interface CronLastRun {
     error?: string;
   }[];
   // Hasil tulis TIDAK disimpan di record ini (self-reference): record hanya
-  // ada di Global Config kalau tulisnya sukses. Hasil tulis live ada di
-  // response /api/cron (storeSaved/storeAttempts) dan probe /api/status.
+  // ada di store kalau tulisnya sukses. Hasil tulis live ada di response
+  // /api/cron (storeSaved/storeAttempts) dan probe /api/status.
 }
 
 export function emptyStore(dayKey: string, mode: RotationMode): UptimeStore {
   return { dayKey, updatedAt: Date.now(), mode, nodes: {} };
 }
 
-/** Baca data uptime dari Vercel Global Config (cache lokal, tanpa network di prod). */
-export async function readUptimeStore(): Promise<UptimeStore | null> {
+export interface WriteResult {
+  ok: boolean;
+  skipped?: boolean;
+  error?: string;
+  /** Log tiap percobaan tulis: "sumberBackend/label -> HTTP status pesan". */
+  attempts?: string[];
+}
+
+// ---------------------------------------------------------------------------
+// Backend utama: Turso (libSQL) — KV table `kv`. Free tier: 5 GB storage,
+// 10 juta rows written / 500 juta rows read per bulan — jauh di atas
+// kebutuhan (2 row/tick, ~4.300 writes/bulan). Global Config hanya dibaca
+// sekali sebagai seed saat Turso masih kosong, dan dipakai sebagai jalur
+// tulis cadangan kalau Turso gagal (kuota Global Config free 250 writes/
+// bulan, jadi TIDAK boleh jadi jalur utama).
+// ---------------------------------------------------------------------------
+
+let tursoClient: Client | null = null;
+let tursoReady: Promise<void> | null = null;
+
+export function tursoConfigured(): boolean {
+  return Boolean(process.env.TURSO_DATABASE_URL?.trim() && process.env.TURSO_AUTH_TOKEN?.trim());
+}
+
+function getTursoClient(): Client | null {
+  if (!tursoConfigured()) return null;
+  if (!tursoClient) {
+    tursoClient = createClient({
+      url: process.env.TURSO_DATABASE_URL!.trim(),
+      authToken: process.env.TURSO_AUTH_TOKEN!.trim(),
+    });
+  }
+  return tursoClient;
+}
+
+function ensureTursoTable(): Promise<void> {
+  if (!tursoReady) {
+    const client = getTursoClient();
+    if (!client) return Promise.resolve();
+    tursoReady = client
+      .execute(
+        'CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL)',
+      )
+      .then(() => undefined)
+      .catch((err) => {
+        tursoReady = null;
+        throw err;
+      });
+  }
+  return tursoReady;
+}
+
+async function tursoGet<T>(key: string): Promise<T | null> {
+  const client = getTursoClient();
+  if (!client) return null;
+  await ensureTursoTable();
+  const res = await client.execute({ sql: 'SELECT value FROM kv WHERE key = ?', args: [key] });
+  const raw = res.rows[0]?.value;
+  if (typeof raw !== 'string' || !raw) return null;
   try {
-    const value = await get<UptimeStore>(UPTIME_KEY);
-    if (!value || typeof value !== 'object' || typeof value.dayKey !== 'string' || typeof value.nodes !== 'object') {
-      return null;
-    }
-    return value;
+    return JSON.parse(raw) as T;
   } catch {
     return null;
   }
 }
+
+async function tursoSetItems(items: { key: string; value: unknown }[]): Promise<WriteResult> {
+  const client = getTursoClient();
+  if (!client) return { ok: false, skipped: true, error: 'TURSO_DATABASE_URL/TURSO_AUTH_TOKEN belum ada', attempts: [] };
+  const attempts: string[] = [];
+  try {
+    await ensureTursoTable();
+    const now = Date.now();
+    await client.batch(
+      items.map((item) => ({
+        sql: 'INSERT INTO kv (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at',
+        args: [item.key, JSON.stringify(item.value), now],
+      })),
+      'write',
+    );
+    attempts.push(`turso/write -> ok (${items.map((i) => i.key).join(',')})`);
+    return { ok: true, attempts };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'unknown';
+    attempts.push(`turso/write -> ERR ${msg}`.slice(0, 220));
+    return { ok: false, error: `turso/write: ${msg}`, attempts };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Global Config — read (seed/fallback) + write cadangan (REST PATCH).
+// ---------------------------------------------------------------------------
 
 export function globalConfigId(): string | null {
   return configIdFromConnectionString();
@@ -88,14 +169,6 @@ function configIdFromConnectionString(): string | null {
   } catch {
     return null;
   }
-}
-
-export interface WriteResult {
-  ok: boolean;
-  skipped?: boolean;
-  error?: string;
-  /** Log tiap percobaan tulis: "sumberToken/endpoint/op -> HTTP status pesan". */
-  attempts?: string[];
 }
 
 function tokenCandidates(): { name: string; value: string }[] {
@@ -118,13 +191,7 @@ export interface GlobalConfigItemInput {
   description: string;
 }
 
-/**
- * Tulis item-item ke Global Config via REST API dalam SATU request PATCH
- * (SDK hanya read). Kuota free: 250 update/bulan — jadi:
- * - semua item digabung satu request,
- * - percobaan dibatasi urutan paling mungkin dulu (upsert/global-config/teamId),
- * - HTTP 429 (kuota habis) langsung berhenti, tidak retry.
- */
+/** Tulis item-item ke Global Config via REST API dalam SATU request PATCH (jalur cadangan saja). */
 export async function writeGlobalConfigItems(items: GlobalConfigItemInput[]): Promise<WriteResult> {
   const configId = configIdFromConnectionString();
   const tokens = tokenCandidates();
@@ -174,7 +241,6 @@ export async function writeGlobalConfigItems(items: GlobalConfigItemInput[]): Pr
         if (res.ok) return { ok: true, attempts };
         lastError = `${label}: HTTP ${res.status} ${msg}`;
         if (res.status === 429) {
-          // Kuota update free habis — retry hanya membakar kuota periode berikut.
           return { ok: false, error: `${lastError} (kuota tulis Global Config free habis, reset ~30 hari)`, attempts };
         }
       } catch (err) {
@@ -195,31 +261,106 @@ export async function writeGlobalConfigItem(
   return writeGlobalConfigItems([{ key, value, description }]);
 }
 
-/** Tulis uptime store + ringkasan run terakhir dalam satu request (hemat kuota). */
-export async function writeCronRunCombined(store: UptimeStore, run: CronLastRun): Promise<WriteResult> {
-  return writeGlobalConfigItems([
-    { key: UPTIME_KEY, value: store, description: 'Uptime harian InstaBox (ditulis /api/cron)' },
-    { key: CRON_LAST_RUN_KEY, value: run, description: 'Ringkasan run terakhir /api/cron (untuk analisa)' },
-  ]);
+// ---------------------------------------------------------------------------
+// Baca: Turso dulu; kalau kosong/gagal, seed dari Global Config (sekali,
+// lalu ditulis ke Turso supaya tick berikutnya tidak membaca Global Config).
+// ---------------------------------------------------------------------------
+
+function isValidStore(value: unknown): value is UptimeStore {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    typeof (value as UptimeStore).dayKey === 'string' &&
+    typeof (value as UptimeStore).nodes === 'object'
+  );
 }
 
-export async function writeUptimeStore(store: UptimeStore): Promise<WriteResult> {
-  return writeGlobalConfigItem(UPTIME_KEY, store, 'Uptime harian InstaBox (ditulis /api/cron)');
+function isValidCronLastRun(value: unknown): value is CronLastRun {
+  return typeof value === 'object' && value !== null && typeof (value as CronLastRun).hitAt === 'number';
 }
 
-/** Baca ringkasan run cron terakhir dari Global Config (SDK read, tanpa token API). */
-export async function readCronLastRun(): Promise<CronLastRun | null> {
+export async function readUptimeStore(): Promise<UptimeStore | null> {
   try {
-    const value = await get<CronLastRun>(CRON_LAST_RUN_KEY);
-    if (!value || typeof value !== 'object' || typeof value.hitAt !== 'number') {
-      return null;
-    }
+    const fromTurso = await tursoGet<UptimeStore>(UPTIME_KEY);
+    if (isValidStore(fromTurso)) return fromTurso;
+  } catch {
+    // Turso gagal dibaca — jatuh ke Global Config di bawah.
+  }
+  try {
+    const value = await get<UptimeStore>(UPTIME_KEY);
+    if (!isValidStore(value)) return null;
+    // Seed Turso dari data Global Config terakhir (fire-and-forget wajar gagal).
+    void tursoSetItems([{ key: UPTIME_KEY, value }]).catch(() => undefined);
     return value;
   } catch {
     return null;
   }
 }
 
+/** Baca ringkasan run cron terakhir dari Turso (fallback Global Config + seed). */
+export async function readCronLastRun(): Promise<CronLastRun | null> {
+  try {
+    const fromTurso = await tursoGet<CronLastRun>(CRON_LAST_RUN_KEY);
+    if (isValidCronLastRun(fromTurso)) return fromTurso;
+  } catch {
+    // jatuh ke Global Config
+  }
+  try {
+    const value = await get<CronLastRun>(CRON_LAST_RUN_KEY);
+    if (!isValidCronLastRun(value)) return null;
+    void tursoSetItems([{ key: CRON_LAST_RUN_KEY, value }]).catch(() => undefined);
+    return value;
+  } catch {
+    return null;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Tulis: Turso utama. Kalau Turso tidak terkonfigurasi/gagal, fallback ke
+// Global Config (satu PATCH gabungan) supaya data tidak hilang.
+// ---------------------------------------------------------------------------
+
+async function writeKvItems(
+  items: { key: string; value: unknown; description: string }[],
+): Promise<WriteResult> {
+  if (!tursoConfigured()) {
+    // JANGAN fallback menulis ke Global Config di sini: kuota free-nya hanya
+    // 250 writes/bulan dan sudah habis. Tulis tiap tick tanpa Turso akan
+    // membakarnya lagi. Diagnostik /api/status (hasTurso:false) memberi tahu
+    // env yang belum dipasang.
+    return {
+      ok: false,
+      skipped: true,
+      error: 'TURSO_DATABASE_URL/TURSO_AUTH_TOKEN belum terkonfigurasi — tulis dilewati',
+      attempts: [],
+    };
+  }
+  const r = await tursoSetItems(items);
+  if (r.ok) return r;
+  const gc = await writeGlobalConfigItems(items);
+  return {
+    ok: gc.ok,
+    error: gc.ok ? undefined : `${r.error}; global-config fallback: ${gc.error ?? 'gagal'}`,
+    attempts: [...(r.attempts ?? []), ...(gc.attempts ?? [])],
+  };
+}
+
+/** Tulis uptime store + ringkasan run terakhir sekaligus (satu batch Turso). */
+export async function writeCronRunCombined(store: UptimeStore, run: CronLastRun): Promise<WriteResult> {
+  return writeKvItems([
+    { key: UPTIME_KEY, value: store, description: 'Uptime harian InstaBox (ditulis /api/cron)' },
+    { key: CRON_LAST_RUN_KEY, value: run, description: 'Ringkasan run terakhir /api/cron (untuk analisa)' },
+  ]);
+}
+
+export async function writeUptimeStore(store: UptimeStore): Promise<WriteResult> {
+  return writeKvItems([
+    { key: UPTIME_KEY, value: store, description: 'Uptime harian InstaBox (ditulis /api/cron)' },
+  ]);
+}
+
 export async function writeCronLastRun(run: CronLastRun): Promise<WriteResult> {
-  return writeGlobalConfigItem(CRON_LAST_RUN_KEY, run, 'Ringkasan run terakhir /api/cron (untuk analisa)');
+  return writeKvItems([
+    { key: CRON_LAST_RUN_KEY, value: run, description: 'Ringkasan run terakhir /api/cron (untuk analisa)' },
+  ]);
 }
