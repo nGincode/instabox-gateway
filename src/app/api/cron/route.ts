@@ -4,6 +4,7 @@ import { getRotationPlan, getNodeAliveMinutes, formatMinutes } from '@/lib/rotat
 import {
   readUptimeStore,
   writeCronRunCombined,
+  appendTickHistory,
   emptyStore,
   type CronLastRun,
   type UptimeStore,
@@ -320,6 +321,9 @@ async function runCron(req: NextRequest): Promise<NextResponse> {
   store.updatedAt = now;
   const save: WriteResult = await writeCronRunCombined(store, lastRun);
 
+  // Riwayat tick append-only untuk analisa mingguan; kegagalan tidak fatal.
+  const history: WriteResult = await appendTickHistory(lastRun);
+
   const payload = {
     hitAt: now,
     ok: results.some((r) => r.ok),
@@ -340,6 +344,8 @@ async function runCron(req: NextRequest): Promise<NextResponse> {
     storeBackend: process.env.TURSO_DATABASE_URL ? 'turso' : 'global-config-fallback',
     storeWriteIntervalMinutes: 0,
     storeWriteDue: true,
+    historySaved: history.ok,
+    historyError: history.error,
     refreshedMachineId: refreshResults[0]?.id ?? null,
     runningCount: runningNow,
     instaboxWake,

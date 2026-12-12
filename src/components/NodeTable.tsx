@@ -3,7 +3,7 @@
 import React, { useState } from 'react';
 import { useRouter } from 'next/navigation';
 import type { NodeHealthStatus } from '@/lib/instabox';
-import type { UptimeAnalytics } from '@/lib/uptime-report';
+import type { UptimeAnalytics, WeeklyAnalytics } from '@/lib/uptime-report';
 
 function formatMinutes(minutes?: number): string {
   if (typeof minutes !== 'number') return '-';
@@ -22,16 +22,19 @@ function machineIdFromUrl(url: string): string | null {
   }
 }
 
-export function NodeTable({
-  initialNodes,
-  initialAnalytics,
-}: {
-  initialNodes: NodeHealthStatus[];
-  initialAnalytics: UptimeAnalytics;
-}): React.JSX.Element {
-  const router = useRouter();
-  const [nodes, setNodes] = useState<NodeHealthStatus[]>(initialNodes);
-  const [analytics, setAnalytics] = useState<UptimeAnalytics>(initialAnalytics);
+export function NodeTable({
+  initialNodes,
+  initialAnalytics,
+  initialWeekly,
+}: {
+  initialNodes: NodeHealthStatus[];
+  initialAnalytics: UptimeAnalytics;
+  initialWeekly: WeeklyAnalytics;
+}): React.JSX.Element {
+  const router = useRouter();
+  const [nodes, setNodes] = useState<NodeHealthStatus[]>(initialNodes);
+  const [analytics, setAnalytics] = useState<UptimeAnalytics>(initialAnalytics);
+  const [weekly, setWeekly] = useState<WeeklyAnalytics>(initialWeekly);
   const [activeTerminal, setActiveTerminal] = useState<NodeHealthStatus | null>(null);
   const [busyNode, setBusyNode] = useState<number | null>(null);
   const [refreshing, setRefreshing] = useState(false);
@@ -91,11 +94,16 @@ export function NodeTable({
   async function refreshStatus(): Promise<void> {
     setRefreshing(true);
     try {
-      const res = await fetch('/api/status', { cache: 'no-store' });
-      if (res.ok) {
-        const json = (await res.json()) as { nodes: NodeHealthStatus[]; analytics?: UptimeAnalytics };
-        setNodes(json.nodes);
-        if (json.analytics) setAnalytics(json.analytics);
+      const res = await fetch('/api/status', { cache: 'no-store' });
+      if (res.ok) {
+        const json = (await res.json()) as {
+          nodes: NodeHealthStatus[];
+          analytics?: UptimeAnalytics;
+          weeklyAnalytics?: WeeklyAnalytics;
+        };
+        setNodes(json.nodes);
+        if (json.analytics) setAnalytics(json.analytics);
+        if (json.weeklyAnalytics) setWeekly(json.weeklyAnalytics);
       } else {
         const err = (await res.json().catch(() => ({}))) as { error?: string };
         setNotice({ type: 'err', text: err.error || `Gagal refresh status (HTTP ${res.status})` });
@@ -278,13 +286,61 @@ export function NodeTable({
             </strong>
           </div>
         </div>
-        <ul style={{ margin: 0, paddingLeft: '1.1rem', color: '#d4d4d8', fontSize: '0.82rem' }}>
-          {analytics.risks.map((risk) => (
-            <li key={risk}>{risk}</li>
-          ))}
-        </ul>
-      </section>
-
+        <ul style={{ margin: 0, paddingLeft: '1.1rem', color: '#d4d4d8', fontSize: '0.82rem' }}>
+          {analytics.risks.map((risk) => (
+            <li key={risk}>{risk}</li>
+          ))}
+        </ul>
+      </section>
+
+      <section
+        style={{
+          border: '1px solid #27272a',
+          borderRadius: '10px',
+          padding: '0.9rem 1rem',
+          marginBottom: '1rem',
+          background: '#0b0b0d',
+        }}
+      >
+        <div style={{ fontWeight: 600, marginBottom: '0.6rem' }}>Analisa 7 Hari Terakhir</div>
+        {weekly.generatedFromTicks === 0 ? (
+          <p style={{ color: '#a1a1aa', margin: 0, fontSize: '0.82rem' }}>
+            Riwayat tick belum tercatat — mulai terkumpul setelah tick cron berikutnya.
+          </p>
+        ) : (
+          <>
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '1.25rem', marginBottom: '0.6rem' }}>
+              <div>
+                <div style={{ fontSize: '0.72rem', color: '#a1a1aa' }}>Tick tercatat</div>
+                <strong>
+                  {weekly.totals.totalTicks} / ~{weekly.totals.expectedTicks} ideal ({weekly.totals.tickCoveragePct.toFixed(1)}%)
+                </strong>
+              </div>
+              <div>
+                <div style={{ fontSize: '0.72rem', color: '#a1a1aa' }}>Gap tick maks</div>
+                <strong>{weekly.totals.maxGapMinutes} menit</strong>
+              </div>
+              <div>
+                <div style={{ fontSize: '0.72rem', color: '#a1a1aa' }}>Durasi tick rata-rata</div>
+                <strong>{weekly.totals.avgDurationMs} ms</strong>
+              </div>
+              <div>
+                <div style={{ fontSize: '0.72rem', color: '#a1a1aa' }}>Hari teramati</div>
+                <strong>{weekly.days.length}</strong>
+              </div>
+            </div>
+            <ul style={{ margin: 0, paddingLeft: '1.1rem', color: '#d4d4d8', fontSize: '0.82rem' }}>
+              {weekly.nodes.map((n) => (
+                <li key={n.machineId}>
+                  …{n.machineId.slice(-8)} — total {formatMinutes(n.totalAliveMinutes)} · rata-rata{' '}
+                  {formatMinutes(n.avgAliveMinutesPerDay)}/hari · cakupan {n.coveragePct.toFixed(1)}% ({n.daysPresent} hari)
+                </li>
+              ))}
+            </ul>
+          </>
+        )}
+      </section>
+
       <div style={{ overflowX: 'auto' }}>
         <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.88rem' }}>
           <thead>

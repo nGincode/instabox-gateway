@@ -103,8 +103,16 @@ function ensureTursoTable(): Promise<void> {
     const client = getTursoClient();
     if (!client) return Promise.resolve();
     tursoReady = client
-      .execute(
-        'CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL)',
+      .batch(
+        [
+          {
+            sql: 'CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL)',
+          },
+          {
+            sql: 'CREATE TABLE IF NOT EXISTS tick_history (hit_at INTEGER PRIMARY KEY, day_key TEXT NOT NULL, duration_ms INTEGER NOT NULL, ok INTEGER NOT NULL, running_count INTEGER NOT NULL, tick_delta_minutes INTEGER NOT NULL, refreshed_machine_id TEXT NOT NULL, nodes_json TEXT NOT NULL)',
+          },
+        ],
+        'write',
       )
       .then(() => undefined)
       .catch((err) => {
@@ -149,6 +157,98 @@ async function tursoSetItems(items: { key: string; value: unknown }[]): Promise<
     const msg = err instanceof Error ? err.message : 'unknown';
     attempts.push(`turso/write -> ERR ${msg}`.slice(0, 220));
     return { ok: false, error: `turso/write: ${msg}`, attempts };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Riwayat tick (append-only) untuk analisa mingguan. Satu row per tick;
+// ukuran ±0,5 KB/row → ±26 MB/tahun, aman di free tier 5 GB.
+// ---------------------------------------------------------------------------
+
+export interface TickHistoryRow {
+  hitAt: number;
+  dayKey: string;
+  durationMs: number;
+  ok: boolean;
+  runningCount: number;
+  tickDeltaMinutes: number;
+  refreshedMachineId: string | null;
+  nodes: { id: string; aliveMinutes: number; running: boolean }[];
+}
+
+/** Catat satu tick ke tick_history. Kegagalan tidak fatal (tick tetap sukses). */
+export async function appendTickHistory(run: CronLastRun): Promise<WriteResult> {
+  const client = getTursoClient();
+  if (!client) return { ok: false, skipped: true, error: 'TURSO belum terkonfigurasi', attempts: [] };
+  try {
+    await ensureTursoTable();
+    await client.execute({
+      sql: 'INSERT OR IGNORE INTO tick_history (hit_at, day_key, duration_ms, ok, running_count, tick_delta_minutes, refreshed_machine_id, nodes_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+      args: [
+        run.hitAt,
+        run.dayKey,
+        run.durationMs,
+        run.ok ? 1 : 0,
+        run.runningCount,
+        run.tickDeltaMinutes,
+        run.refreshedMachineId ?? '',
+        JSON.stringify(
+          run.uptime.map((u) => ({ id: u.id, alive: u.aliveMinutesToday, running: u.running })),
+        ),
+      ],
+    });
+    return { ok: true, attempts: ['turso/history -> ok'] };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'unknown';
+    return { ok: false, error: `turso/history: ${msg}`, attempts: [`turso/history -> ERR ${msg}`.slice(0, 220)] };
+  }
+}
+
+/** Baca riwayat tick sejak `sinceMs` (urutan menaik). Gagal/kosong → []. */
+export async function readTickHistory(sinceMs: number): Promise<TickHistoryRow[]> {
+  const client = getTursoClient();
+  if (!client) return [];
+  try {
+    await ensureTursoTable();
+    const res = await client.execute({
+      sql: 'SELECT hit_at, day_key, duration_ms, ok, running_count, tick_delta_minutes, refreshed_machine_id, nodes_json FROM tick_history WHERE hit_at >= ? ORDER BY hit_at ASC',
+      args: [sinceMs],
+    });
+    const rows: TickHistoryRow[] = [];
+    for (const r of res.rows) {
+      let nodes: TickHistoryRow['nodes'] = [];
+      try {
+        const parsed = JSON.parse(String(r.nodes_json ?? '[]')) as unknown;
+        if (Array.isArray(parsed)) {
+          nodes = parsed
+            .filter((n) => typeof n === 'object' && n !== null)
+            .map((n) => {
+              const o = n as { id?: unknown; alive?: unknown; running?: unknown };
+              return {
+                id: String(o.id ?? ''),
+                aliveMinutes: typeof o.alive === 'number' ? o.alive : 0,
+                running: o.running === true,
+              };
+            })
+            .filter((n) => n.id.length > 0);
+        }
+      } catch {
+        nodes = [];
+      }
+      rows.push({
+        hitAt: Number(r.hit_at ?? 0),
+        dayKey: String(r.day_key ?? ''),
+        durationMs: Number(r.duration_ms ?? 0),
+        ok: Number(r.ok ?? 0) === 1,
+        runningCount: Number(r.running_count ?? 0),
+        tickDeltaMinutes: Number(r.tick_delta_minutes ?? 0),
+        refreshedMachineId: String(r.refreshed_machine_id ?? '') || null,
+        nodes,
+      });
+    }
+    return rows.filter((r) => r.hitAt > 0 && r.dayKey.length > 0);
+  } catch {
+    return [];
   }
 }
 

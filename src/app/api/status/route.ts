@@ -4,12 +4,13 @@ import { getRotationPlan, formatMinutes } from '@/lib/rotation';
 import {
   readUptimeStore,
   readCronLastRun,
+  readTickHistory,
   writeCronLastRun,
   globalConfigId,
   tursoConfigured,
   type CronLastRun,
 } from '@/lib/uptime-store';
-import { analyzeUptime } from '@/lib/uptime-report';
+import { analyzeUptime, analyzeWeekly } from '@/lib/uptime-report';
 
 export const dynamic = 'force-dynamic';
 
@@ -55,6 +56,7 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
   });
 
   const analytics = analyzeUptime(nodes, store);
+  const weeklyAnalytics = analyzeWeekly(await readTickHistory(Date.now() - 7 * 24 * 3600 * 1000));
 
   const gcId = globalConfigId();
 
@@ -75,6 +77,7 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
       globalConfigIdPrefix: gcId ? gcId.slice(0, 10) : null,
     },
     analytics,
+    weeklyAnalytics,
     totalNodes: nodes.length,
     onlineNodes: nodes.filter((n) => n.online).length,
     rotation: {

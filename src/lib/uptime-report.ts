@@ -1,6 +1,6 @@
 import type { NodeHealthStatus } from './instabox';
 import { getRotationPlan } from './rotation';
-import { readUptimeStore, type UptimeStore } from './uptime-store';
+import { readUptimeStore, type TickHistoryRow, type UptimeStore } from './uptime-store';
 
 export type RiskLevel = 'rendah' | 'sedang' | 'tinggi';
 
@@ -175,4 +175,113 @@ export function analyzeUptime(nodes: NodeHealthStatus[], store: UptimeStore | nu
 export async function getUptimeAnalytics(nodes: NodeHealthStatus[]): Promise<UptimeAnalytics> {
   const store = await readUptimeStore();
   return analyzeUptime(nodes, store);
+}
+
+// ---------------------------------------------------------------------------
+// Analisa mingguan dari riwayat tick (tick_history di Turso).
+// - Per node: total aliveMinutes dari snapshot terakhir tiap hari, dirata-rata
+//   per hari yang punya data; cakupan vs menit yang sudah berlalu.
+// - Tick reliability: tick aktual vs ideal (interval 10 menit).
+// ---------------------------------------------------------------------------
+
+export interface WeeklyNodeAnalytics {
+  machineId: string;
+  daysPresent: number;
+  totalAliveMinutes: number;
+  avgAliveMinutesPerDay: number;
+  coveragePct: number;
+  lastAliveMinutes: number;
+}
+
+export interface WeeklyDayAnalytics {
+  dayKey: string;
+  ticks: number;
+  maxGapMinutes: number;
+  avgDurationMs: number;
+  complete: boolean;
+}
+
+export interface WeeklyAnalytics {
+  generatedFromTicks: number;
+  days: WeeklyDayAnalytics[];
+  nodes: WeeklyNodeAnalytics[];
+  totals: {
+    totalTicks: number;
+    expectedTicks: number;
+    tickCoveragePct: number;
+    maxGapMinutes: number;
+    avgDurationMs: number;
+  };
+}
+
+const TICK_INTERVAL_MINUTES = 10;
+
+export function analyzeWeekly(rowsIn: TickHistoryRow[]): WeeklyAnalytics {
+  const rows = [...rowsIn].sort((a, b) => a.hitAt - b.hitAt);
+  const machineIds = new Set<string>();
+  for (const row of rows) for (const n of row.nodes) machineIds.add(n.id);
+
+  const plan = getRotationPlan(Math.max(1, machineIds.size));
+  const todayKey = plan.dayKey;
+  const expectedMinutesFor = (dayKey: string): number =>
+    dayKey === todayKey ? Math.max(0, plan.minutesSinceMidnight) : 24 * 60;
+
+  const byDay = new Map<string, TickHistoryRow[]>();
+  for (const row of rows) {
+    const list = byDay.get(row.dayKey) ?? [];
+    list.push(row);
+    byDay.set(row.dayKey, list);
+  }
+
+  const days: WeeklyDayAnalytics[] = [];
+  let expectedTicks = 0;
+  for (const [dayKey, dayRows] of [...byDay.entries()].sort(([a], [b]) => a.localeCompare(b))) {
+    expectedTicks += Math.floor(expectedMinutesFor(dayKey) / TICK_INTERVAL_MINUTES);
+    days.push({
+      dayKey,
+      ticks: dayRows.length,
+      maxGapMinutes: dayRows.reduce((m, r) => Math.max(m, r.tickDeltaMinutes), 0),
+      avgDurationMs: dayRows.length
+        ? Math.round(dayRows.reduce((s, r) => s + r.durationMs, 0) / dayRows.length)
+        : 0,
+      complete: dayKey !== todayKey,
+    });
+  }
+
+  const nodes: WeeklyNodeAnalytics[] = [...machineIds].sort().map((machineId) => {
+    let totalAliveMinutes = 0;
+    let expectedMinutes = 0;
+    let daysPresent = 0;
+    let lastAliveMinutes = 0;
+    for (const [dayKey, dayRows] of byDay.entries()) {
+      const last = dayRows[dayRows.length - 1];
+      const entry = last?.nodes.find((n) => n.id === machineId);
+      if (!entry) continue;
+      daysPresent += 1;
+      totalAliveMinutes += entry.aliveMinutes;
+      expectedMinutes += expectedMinutesFor(dayKey);
+      lastAliveMinutes = entry.aliveMinutes;
+    }
+    return {
+      machineId,
+      daysPresent,
+      totalAliveMinutes,
+      avgAliveMinutesPerDay: daysPresent > 0 ? Math.round(totalAliveMinutes / daysPresent) : 0,
+      coveragePct: expectedMinutes > 0 ? Math.min(100, (totalAliveMinutes / expectedMinutes) * 100) : 0,
+      lastAliveMinutes,
+    };
+  });
+
+  return {
+    generatedFromTicks: rows.length,
+    days,
+    nodes,
+    totals: {
+      totalTicks: rows.length,
+      expectedTicks,
+      tickCoveragePct: expectedTicks > 0 ? Math.min(100, (rows.length / expectedTicks) * 100) : 0,
+      maxGapMinutes: rows.reduce((m, r) => Math.max(m, r.tickDeltaMinutes), 0),
+      avgDurationMs: rows.length ? Math.round(rows.reduce((s, r) => s + r.durationMs, 0) / rows.length) : 0,
+    },
+  };
 }
