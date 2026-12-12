@@ -280,17 +280,23 @@ function isValidCronLastRun(value: unknown): value is CronLastRun {
 }
 
 export async function readUptimeStore(): Promise<UptimeStore | null> {
+  let tursoError = false;
   try {
     const fromTurso = await tursoGet<UptimeStore>(UPTIME_KEY);
     if (isValidStore(fromTurso)) return fromTurso;
   } catch {
-    // Turso gagal dibaca — jatuh ke Global Config di bawah.
+    tursoError = true;
+    // Turso gagal dibaca — jatuh ke Global Config di bawah (tanpa seed-write).
   }
   try {
     const value = await get<UptimeStore>(UPTIME_KEY);
     if (!isValidStore(value)) return null;
-    // Seed Turso dari data Global Config terakhir (fire-and-forget wajar gagal).
-    void tursoSetItems([{ key: UPTIME_KEY, value }]).catch(() => undefined);
+    // Seed Turso HANYA bila Turso terjangkau tapi masih kosong (migrasi awal).
+    // Bila read Turso error sesaat, seed-write bisa menimpa data Turso yang
+    // lebih segar dengan data Global Config basi — dilarang.
+    if (!tursoError) {
+      void tursoSetItems([{ key: UPTIME_KEY, value }]).catch(() => undefined);
+    }
     return value;
   } catch {
     return null;
@@ -299,16 +305,20 @@ export async function readUptimeStore(): Promise<UptimeStore | null> {
 
 /** Baca ringkasan run cron terakhir dari Turso (fallback Global Config + seed). */
 export async function readCronLastRun(): Promise<CronLastRun | null> {
+  let tursoError = false;
   try {
     const fromTurso = await tursoGet<CronLastRun>(CRON_LAST_RUN_KEY);
     if (isValidCronLastRun(fromTurso)) return fromTurso;
   } catch {
-    // jatuh ke Global Config
+    tursoError = true;
+    // jatuh ke Global Config (tanpa seed-write, alasan sama seperti di atas)
   }
   try {
     const value = await get<CronLastRun>(CRON_LAST_RUN_KEY);
     if (!isValidCronLastRun(value)) return null;
-    void tursoSetItems([{ key: CRON_LAST_RUN_KEY, value }]).catch(() => undefined);
+    if (!tursoError) {
+      void tursoSetItems([{ key: CRON_LAST_RUN_KEY, value }]).catch(() => undefined);
+    }
     return value;
   } catch {
     return null;

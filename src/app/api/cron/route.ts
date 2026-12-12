@@ -164,11 +164,12 @@ async function runCron(req: NextRequest): Promise<NextResponse> {
     if (info.ok && info.state === 'running') {
       // Tulis tiap tick (Turso), gap normal ≈ interval scheduler (±10m).
       // Kalau node running di tick terakhir DAN sekarang, kreditkan gap penuh
-      // (maks 600m) — menutup tick hilang/terlambat scheduler cron-job.org.
+      // tapi dibatasi 60m — menutup tick hilang/terlambat scheduler tanpa
+      // over-credit besar bila base store basi (mis. fallback seed lama).
       // Selain itu batasi 30m supaya node yang baru hidup tidak over-credit.
       const wasRunningAtPersist =
         record.lastSeenAt !== null && record.lastSeenAt >= prevUpdatedAt - 1000;
-      const credit = wasRunningAtPersist ? gapMinutes : Math.min(30, gapMinutes);
+      const credit = wasRunningAtPersist ? Math.min(60, gapMinutes) : Math.min(30, gapMinutes);
       record.aliveMinutes = Math.min(24 * 60, record.aliveMinutes + credit);
       record.lastSeenAt = now;
       record.runningTicks = (record.runningTicks ?? 0) + 1;
