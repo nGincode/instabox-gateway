@@ -49,7 +49,7 @@ export interface NodeHealthStatus {
   todayAliveMinutes?: number;
   maxDailyAliveMinutes?: number;
   rotationActive?: boolean;
-  /** Menit hidup hari ini hasil catatan /api/cron (Global Config). */
+  /** Menit hidup hari ini hasil catatan /api/cron (Turso). */
   storedAliveMinutes?: number;
 }
 

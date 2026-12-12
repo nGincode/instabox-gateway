@@ -54,10 +54,10 @@ export function analyzeUptime(nodes: NodeHealthStatus[], store: UptimeStore | nu
   const plan = getRotationPlan(nodes.length);
   const targetMinutes = plan.maxDailyAliveMinutes;
   const elapsedMinutes = plan.minutesSinceMidnight;
-  // "Kesegaran cron" = hit keepalive terakhir ke node (lastHitAt dari /health),
-  // bukan umur store. Store sengaja ditulis dibatasi interval (kuota Global
-  // Config free 250/bulan), jadi umur store bisa berjam-jam walau scheduler
-  // sehat — yang membuktikan scheduler hidup adalah hit node terbaru.
+  // "Kesegaran cron" = yang paling segar antara umur store (Turso, ditulis
+  // tiap tick) dan hit keepalive terakhir ke node (lastHitAt dari /health).
+  // Store segar membuktikan tick terakhir selesai menulis; hit node terbaru
+  // membuktikan keepalive benar-benar mendarat di node.
   const storeAgeMinutes = store ? Math.max(0, Math.floor((Date.now() - store.updatedAt) / 60000)) : null;
   const nodeHitAges = nodes
     .map((n) => n.lastHitMinutesAgo)

@@ -57,6 +57,7 @@ async function readMachine(machine: Machine): Promise<MachineInfo> {
     const res = await fetch(`${machine.base}/v1/machines/${encodeURIComponent(machine.id)}`, {
       headers: machine.headers,
       cache: 'no-store',
+      signal: AbortSignal.timeout(8000),
     });
     const json = (await res.json().catch(() => ({}))) as {
       state?: string;
@@ -86,6 +87,7 @@ async function act(machine: Machine, action: 'start' | 'resume' | 'suspend', sta
       method: 'POST',
       headers: idemHeaders(machine, action),
       cache: 'no-store',
+      signal: AbortSignal.timeout(10000),
     });
     const json = (await res.json().catch(() => ({}))) as { state?: string; error?: { message?: string }; message?: string };
     return {
@@ -139,6 +141,16 @@ async function runCron(req: NextRequest): Promise<NextResponse> {
   const prevUpdatedAt = store.updatedAt;
   const gapMinutes = Math.min(600, Math.max(0, Math.floor((now - prevUpdatedAt) / 60000)));
 
+  // Pencatat reset sesi: dipakai jalur refresh (suspend+resume) DAN jalur
+  // bangunkan node offline (start/resume), supaya refreshCount/lastRefreshAt
+  // di analytics akurat dan guard recentlyRefreshed konsisten.
+  const markSessionReset = (machineId: string) => {
+    const record = store.nodes[machineId];
+    if (!record) return;
+    record.lastRefreshAt = now;
+    record.refreshCount = (record.refreshCount ?? 0) + 1;
+  };
+
   // ==== baca state semua mesin ====
   const infos = await Promise.all(machines.map((machine) => readMachine(machine)));
 
@@ -150,9 +162,13 @@ async function runCron(req: NextRequest): Promise<NextResponse> {
       store.nodes[machine.id] ?? { aliveMinutes: 0, lastSeenAt: null, lastRefreshAt: null, ticks: 0, runningTicks: 0, refreshCount: 0 };
     record.ticks = (record.ticks ?? 0) + 1;
     if (info.ok && info.state === 'running') {
-      // Tulis tiap tick (Turso), jadi gap ≈ interval scheduler (±10m).
-      // Batasi kredit 30m supaya tick yang hilang tidak over-credit.
-      const credit = Math.min(30, gapMinutes);
+      // Tulis tiap tick (Turso), gap normal ≈ interval scheduler (±10m).
+      // Kalau node running di tick terakhir DAN sekarang, kreditkan gap penuh
+      // (maks 600m) — menutup tick hilang/terlambat scheduler cron-job.org.
+      // Selain itu batasi 30m supaya node yang baru hidup tidak over-credit.
+      const wasRunningAtPersist =
+        record.lastSeenAt !== null && record.lastSeenAt >= prevUpdatedAt - 1000;
+      const credit = wasRunningAtPersist ? gapMinutes : Math.min(30, gapMinutes);
       record.aliveMinutes = Math.min(24 * 60, record.aliveMinutes + credit);
       record.lastSeenAt = now;
       record.runningTicks = (record.runningTicks ?? 0) + 1;
@@ -160,18 +176,21 @@ async function runCron(req: NextRequest): Promise<NextResponse> {
     store.nodes[machine.id] = record;
   }
 
-  // ==== kadangkan sesi: suspend singkat + resume, satu node per tick ====
+  // ==== perbarui sesi: suspend singkat + resume, maks 2 node per tick ====
   const refreshAfterMinutes = Number(process.env.INSTABOX_REFRESH_AFTER_MINUTES || '240');
   const refreshResults: WakeResult[] = [];
   const offlineResults: WakeResult[] = [];
 
-  for (let i = 0; i < machines.length; i += 1) {
-    const machine = machines[i];
-    const info = infos[i];
-    if (!machine || !info?.ok) continue;
-    if (info.state === 'suspended' || info.state === 'stopped') {
-      offlineResults.push(await act(machine, info.state === 'stopped' ? 'start' : 'resume', info.state));
-    }
+  // Bangunkan node offline secara paralel (operasi independen antar node).
+  const offlineTargets = machines
+    .map((machine, i) => ({ machine, info: infos[i] }))
+    .filter((t) => t.info?.ok && (t.info.state === 'suspended' || t.info.state === 'stopped'));
+  const offlineWakes = await Promise.all(
+    offlineTargets.map((t) => act(t.machine, t.info?.state === 'stopped' ? 'start' : 'resume', t.info?.state)),
+  );
+  for (const wake of offlineWakes) {
+    offlineResults.push(wake);
+    if (wake.ok) markSessionReset(wake.id);
   }
 
   if (plan.mode === 'continuous') {
@@ -206,11 +225,7 @@ async function runCron(req: NextRequest): Promise<NextResponse> {
       const resume = await act(pick.machine, 'resume', 'suspended');
       refreshResults.push(resume);
       if (resume.ok) runningCount += 1;
-      const record = store.nodes[pick.machine.id];
-      if (record && resume.ok) {
-        record.lastRefreshAt = now;
-        record.refreshCount = (record.refreshCount ?? 0) + 1;
-      }
+      if (resume.ok) markSessionReset(pick.machine.id);
     }
   }
 
@@ -219,13 +234,12 @@ async function runCron(req: NextRequest): Promise<NextResponse> {
   // menolak dengan 409 dan dicoba lagi di tick berikutnya.
   const runningNow = infos.filter((info) => info.ok && info.state === 'running').length;
   if (runningNow === 0) {
-    for (let i = 0; i < machines.length; i += 1) {
-      const machine = machines[i];
-      const info = infos[i];
-      if (!machine || !info?.ok) continue;
-      if (info.state === 'suspended' || info.state === 'stopped') {
-        offlineResults.push(await act(machine, info.state === 'stopped' ? 'start' : 'resume', info.state));
-      }
+    const safetyWakes = await Promise.all(
+      offlineTargets.map((t) => act(t.machine, t.info?.state === 'stopped' ? 'start' : 'resume', t.info?.state)),
+    );
+    for (const wake of safetyWakes) {
+      offlineResults.push(wake);
+      if (wake.ok) markSessionReset(wake.id);
     }
   }
 
@@ -246,6 +260,7 @@ async function runCron(req: NextRequest): Promise<NextResponse> {
           headers: { 'Content-Type': 'application/json', 'x-instabox-secret': secret },
           body: JSON.stringify({ ping: true, source: 'cron', phase: plan.phase, dayKey: plan.dayKey }),
           cache: 'no-store',
+          signal: AbortSignal.timeout(8000),
         });
         return { url, ok: res.ok, status: res.status };
       } catch {
