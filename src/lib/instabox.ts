@@ -1,4 +1,5 @@
 import { getRotationPlan, getNodeAliveMinutes } from './rotation';
+import { hasWakeTarget, runInstaboxAction, type InstaboxActionResult } from './instabox-control';
 
 export interface InstaBoxRequestPayload {
   [key: string]: unknown;
@@ -37,9 +38,21 @@ export interface NodeHealthStatus {
   url: string;
   terminalUrl: string;
   online: boolean;
+  /** Umur proses API di dalam box (process.uptime). TIDAK reset saat suspend/resume. */
   uptimeSeconds: number;
   uptimeFormatted: string;
-  remainingSessionMinutes: number;
+  /**
+   * Sisa sesi VM saat ini dari platform: maxRunMinutes - (now - runStartedAt).
+   * Null bila data platform tidak tersedia / VM tidak running — jangan ditebak.
+   */
+  remainingSessionMinutes: number | null;
+  machineId: string | null;
+  machineState: string | null;
+  sessionStartedAt: string | null;
+  sessionElapsedMinutes: number | null;
+  sessionBudgetMinutes: number | null;
+  cooldownUntil: string | null;
+  machineError?: string;
   lastHitAt: number | null;
   lastHitMinutesAgo: number | null;
   latencyMs: number;
@@ -65,6 +78,66 @@ function classifyLatency(online: boolean, latencyMs: number): NodeHealthStatus['
   if (latencyMs < 400) return 'Cepat';
   if (latencyMs < 1500) return 'Normal';
   return 'Cold-Wake';
+}
+
+/** machineId dari hostname URL publik, mis. 3000-agrf....instabox.tech -> m_agrf.... */
+export function machineIdFromApiUrl(apiUrl: string): string | null {
+  try {
+    const m = new URL(apiUrl).hostname.match(/^(?:3000|7681)-([a-z0-9]+)\./i);
+    return m?.[1] ? `m_${m[1]}` : null;
+  } catch {
+    return null;
+  }
+}
+
+export interface MachineSessionInfo {
+  machineState: string | null;
+  sessionStartedAt: string | null;
+  sessionElapsedMinutes: number | null;
+  sessionBudgetMinutes: number | null;
+  remainingSessionMinutes: number | null;
+  cooldownUntil: string | null;
+  error?: string;
+}
+
+const NO_MACHINE_SESSION: MachineSessionInfo = {
+  machineState: null,
+  sessionStartedAt: null,
+  sessionElapsedMinutes: null,
+  sessionBudgetMinutes: null,
+  remainingSessionMinutes: null,
+  cooldownUntil: null,
+};
+
+/**
+ * Sesi VM dari API platform (sumber kebenaran untuk sisa sesi).
+ * Budget hanya valid saat running: box paused/stopped melaporkan 480
+ * (maks teoretis), bukan budget run berikutnya.
+ */
+export async function fetchMachineSession(machineId: string | null): Promise<MachineSessionInfo> {
+  if (!machineId || !hasWakeTarget(machineId)) return { ...NO_MACHINE_SESSION };
+
+  let result: InstaboxActionResult;
+  try {
+    result = await runInstaboxAction({ machineId, action: 'status' });
+  } catch (err) {
+    return { ...NO_MACHINE_SESSION, error: err instanceof Error ? err.message : 'unknown' };
+  }
+  if (!result.ok) return { ...NO_MACHINE_SESSION, error: result.error ?? 'status failed' };
+
+  const startedMs = result.runStartedAt ? Date.parse(result.runStartedAt) : NaN;
+  const running = result.state === 'running';
+  const elapsed = Number.isFinite(startedMs) ? Math.max(0, Math.floor((Date.now() - startedMs) / 60000)) : null;
+  const budget = running && typeof result.maxRunMinutes === 'number' && result.maxRunMinutes > 0 ? result.maxRunMinutes : null;
+
+  return {
+    machineState: result.state ?? null,
+    sessionStartedAt: result.runStartedAt ?? null,
+    sessionElapsedMinutes: running ? elapsed : null,
+    sessionBudgetMinutes: budget,
+    remainingSessionMinutes: budget !== null && elapsed !== null ? Math.max(0, budget - elapsed) : null,
+    cooldownUntil: result.cooldownUntil ?? null,
+  };
 }
 
 export function getConfiguredNodes(): NodeConfig[] {
@@ -293,6 +366,21 @@ export async function checkAllNodesHealth(): Promise<NodeHealthStatus[]> {
   return Promise.all(
     nodes.map(async (item, idx): Promise<NodeHealthStatus> => {
       const start = Date.now();
+      const machineId = machineIdFromApiUrl(item.apiUrl);
+      // Dua sumber berbeda, jangan dicampur:
+      // - /health  = umur proses API (process.uptime, lintas suspend/resume)
+      // - API platform = sesi VM saat ini (runStartedAt/maxRunMinutes)
+      const sessionPromise = fetchMachineSession(machineId);
+      const base = {
+        node: idx + 1,
+        url: item.apiUrl,
+        terminalUrl: item.terminalUrl,
+        machineId,
+        todayAliveMinutes: getNodeAliveMinutes(rotation, idx),
+        maxDailyAliveMinutes: rotation.maxDailyAliveMinutes,
+        rotationActive: activeSet.has(idx),
+      };
+
       try {
         const res = await fetch(`${item.apiUrl}/health`, {
           cache: 'no-store',
@@ -310,43 +398,45 @@ export async function checkAllNodesHealth(): Promise<NodeHealthStatus[]> {
         const lastHitMinutesAgo =
           lastHitAt !== null ? Math.max(0, Math.floor((now - lastHitAt) / 60000)) : null;
 
-        // Batas sesi InstaBox 8 jam = 480 menit
-        const remainingSessionMinutes = Math.max(0, 480 - Math.floor(uptimeSeconds / 60));
+        const session = await sessionPromise;
 
         return {
-          node: idx + 1,
-          url: item.apiUrl,
-          terminalUrl: item.terminalUrl,
+          ...base,
           online: res.ok,
           uptimeSeconds,
           uptimeFormatted: formatUptime(uptimeSeconds),
-          remainingSessionMinutes,
+          remainingSessionMinutes: session.remainingSessionMinutes,
+          machineState: session.machineState,
+          sessionStartedAt: session.sessionStartedAt,
+          sessionElapsedMinutes: session.sessionElapsedMinutes,
+          sessionBudgetMinutes: session.sessionBudgetMinutes,
+          cooldownUntil: session.cooldownUntil,
+          machineError: session.error,
           lastHitAt,
           lastHitMinutesAgo,
           latencyMs,
           speedRating: classifyLatency(res.ok, latencyMs),
-          todayAliveMinutes: getNodeAliveMinutes(rotation, idx),
-          maxDailyAliveMinutes: rotation.maxDailyAliveMinutes,
-          rotationActive: activeSet.has(idx),
         };
       } catch (err) {
         const latencyMs = Date.now() - start;
+        const session = await sessionPromise;
         return {
-          node: idx + 1,
-          url: item.apiUrl,
-          terminalUrl: item.terminalUrl,
+          ...base,
           online: false,
           uptimeSeconds: 0,
           uptimeFormatted: '0 jam 0 mnt',
-          remainingSessionMinutes: 0,
+          remainingSessionMinutes: session.remainingSessionMinutes,
+          machineState: session.machineState,
+          sessionStartedAt: session.sessionStartedAt,
+          sessionElapsedMinutes: session.sessionElapsedMinutes,
+          sessionBudgetMinutes: session.sessionBudgetMinutes,
+          cooldownUntil: session.cooldownUntil,
+          machineError: session.error,
           lastHitAt: null,
           lastHitMinutesAgo: null,
           latencyMs,
           speedRating: 'Offline',
           error: err instanceof Error ? err.message : 'Unreachable',
-          todayAliveMinutes: getNodeAliveMinutes(rotation, idx),
-          maxDailyAliveMinutes: rotation.maxDailyAliveMinutes,
-          rotationActive: activeSet.has(idx),
         };
       }
     })

@@ -348,7 +348,8 @@ export function NodeTable({
               <th style={{ padding: '0.75rem' }}>Node</th>
               <th style={{ padding: '0.75rem' }}>URL</th>
               <th style={{ padding: '0.75rem' }}>Status</th>
-              <th style={{ padding: '0.75rem' }}>Uptime Proses (estimasi sisa sesi)</th>
+              <th style={{ padding: '0.75rem' }}>Sesi VM Saat Ini (platform)</th>
+              <th style={{ padding: '0.75rem' }}>Umur Proses API</th>
               <th style={{ padding: '0.75rem' }}>Hidup Hari Ini / Max per Hari</th>
               <th style={{ padding: '0.75rem' }}>Analisa 24 Jam</th>
               <th style={{ padding: '0.75rem' }}>Hit Terakhir</th>
@@ -363,24 +364,72 @@ export function NodeTable({
                 <td style={{ padding: '0.75rem', wordBreak: 'break-all', maxWidth: '240px' }}>
                   {node.url}
                 </td>
-                <td style={{ padding: '0.75rem', color: node.online ? '#4ade80' : '#f87171', fontWeight: 600 }}>
-                  {node.online ? 'ONLINE' : 'OFFLINE'}
-                </td>
-                <td style={{ padding: '0.75rem' }}>
-                  <div>{node.uptimeFormatted}</div>
-                  {node.online && (
-                    <div style={{ fontSize: '0.75rem', color: '#a1a1aa' }}>
-                      Sisa Â±{Math.floor(node.remainingSessionMinutes / 60)}j {node.remainingSessionMinutes % 60}m
-                    </div>
-                  )}
+                <td style={{ padding: '0.75rem', color: node.online ? '#4ade80' : '#f87171', fontWeight: 600 }}>
+                  <div>{node.online ? 'ONLINE' : 'OFFLINE'}</div>
+                  {node.machineState && (
+                    <div style={{ fontSize: '0.75rem', color: '#a1a1aa', fontWeight: 400 }}>
+                      VM: {node.machineState}
+                    </div>
+                  )}
+                </td>
+                <td style={{ padding: '0.75rem' }}>
+                  {node.machineState ? (
+                    <>
+                      <div>
+                        {node.machineState === 'running' && node.sessionElapsedMinutes !== null
+                          ? `Berjalan ${formatMinutes(node.sessionElapsedMinutes)}`
+                          : node.machineState}
+                        {node.sessionBudgetMinutes !== null && (
+                          <span style={{ color: '#a1a1aa' }}> / maks {formatMinutes(node.sessionBudgetMinutes)}</span>
+                        )}
+                      </div>
+                      {node.remainingSessionMinutes !== null ? (
+                        <div style={{ fontSize: '0.75rem', color: '#a1a1aa' }}>
+                          Sisa sesi {formatMinutes(node.remainingSessionMinutes)}
+                        </div>
+                      ) : (
+                        <div style={{ fontSize: '0.75rem', color: '#a1a1aa' }}>Sisa sesi: tidak ada sesi aktif</div>
+                      )}
+                      {node.sessionStartedAt && node.machineState === 'running' && (
+                        <div style={{ fontSize: '0.75rem', color: '#71717a' }}>
+                          Mulai {new Date(node.sessionStartedAt).toLocaleString('id-ID')}
+                        </div>
+                      )}
+                      {node.cooldownUntil && new Date(node.cooldownUntil).getTime() > Date.now() && (
+                        <div style={{ fontSize: '0.75rem', color: '#facc15' }}>
+                          Cooldown s/d {new Date(node.cooldownUntil).toLocaleString('id-ID')}
+                        </div>
+                      )}
+                    </>
+                  ) : (
+                    <div style={{ fontSize: '0.75rem', color: '#facc15' }}>
+                      Data sesi platform tidak tersedia
+                      <div style={{ color: '#71717a' }}>
+                        {node.machineError
+                          ? `API: ${node.machineError}`
+                          : 'Machine bukan target WAKE_TARGETS — sisa sesi tidak ditebak dari umur proses.'}
+                      </div>
+                    </div>
+                  )}
+                </td>
+                <td style={{ padding: '0.75rem' }}>
+                  <div>{node.uptimeFormatted}</div>
+                  <div style={{ fontSize: '0.75rem', color: '#a1a1aa' }}>
+                    Sejak proses API start terakhir. Suspend/resume TIDAK reset; reset saat stop/start, reboot, atau proses restart.
+                  </div>
                 </td>
                 <td style={{ padding: '0.75rem' }}>
                   <div>
                     <strong>{formatMinutes(node.storedAliveMinutes ?? node.todayAliveMinutes)}</strong>
                     <span style={{ color: '#71717a' }}> / {formatMinutes(node.maxDailyAliveMinutes)}</span>
                   </div>
-                  <div style={{ fontSize: '0.75rem', color: node.rotationActive ? '#4ade80' : '#71717a' }}>
-                    {node.rotationActive ? 'Target hidup' : 'Jeda rotasi'}
+                  <div style={{ fontSize: '0.75rem', color: node.rotationActive ? '#4ade80' : '#71717a' }}>
+                    {node.rotationActive ? 'Target hidup' : 'Jeda rotasi'}
+                  </div>
+                  <div style={{ fontSize: '0.75rem', color: '#71717a' }}>
+                    {typeof node.storedAliveMinutes === 'number'
+                      ? 'Sumber: catatan tick cron Turso (estimasi per tick ±10 mnt, bukan hitungan detik).'
+                      : 'Sumber: estimasi jadwal rotasi (data Turso belum ada).'}
                   </div>
                 </td>
                 <td style={{ padding: '0.75rem', minWidth: '170px' }}>

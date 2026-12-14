@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { checkAllNodesHealth } from '@/lib/instabox';
+import { checkAllNodesHealth, machineIdFromApiUrl } from '@/lib/instabox';
 import { getRotationPlan, formatMinutes } from '@/lib/rotation';
 import {
   readUptimeStore,
@@ -48,9 +48,7 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
   const plan = getRotationPlan(nodes.length);
 
   const enriched = nodes.map((node) => {
-    const machineId = node.url.includes('://3000-')
-      ? `m_${new URL(node.url).hostname.split('.')[0]?.replace(/^3000-/, '')}`
-      : '';
+    const machineId = node.machineId ?? machineIdFromApiUrl(node.url);
     const record = machineId ? store?.nodes[machineId] : undefined;
     return record ? { ...node, storedAliveMinutes: record.aliveMinutes } : node;
   });

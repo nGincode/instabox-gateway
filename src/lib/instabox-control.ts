@@ -10,6 +10,12 @@ export type InstaboxActionResult = {
   state?: string;
   desiredState?: string;
   error?: string;
+  /** Data sesi VM dari platform (hanya terisi pada action 'status'). */
+  runStartedAt?: string | null;
+  maxRunMinutes?: number;
+  cooldownUntil?: string | null;
+  autoSuspendAfterSeconds?: number;
+  createdAt?: string;
 };
 
 export function getWakeTargets(): WakeTarget[] {
@@ -64,6 +70,11 @@ function findTargetForMachine(machineId: string): { target: WakeTarget; apiUrl: 
     }
   }
   return null;
+}
+
+/** True bila machineId terdaftar di WAKE_TARGETS / mode single-key. */
+export function hasWakeTarget(machineId: string): boolean {
+  return findTargetForMachine(machineId) !== null;
 }
 
 export function resolveTargetByIndex(nodeIndex: number): { machineId: string; apiKey: string; apiUrl: string } | null {
@@ -124,7 +135,19 @@ export async function runInstaboxAction(opts: {
       const r = await fetch(base, { headers, cache: 'no-store' });
       const j = await r.json().catch(() => ({} as any));
       if (!r.ok) return { id: machineId, action: 'status', ok: false, status: r.status, error: j?.error?.message || j?.message || 'status failed' };
-      return { id: machineId, action: 'status', ok: true, status: r.status, state: j?.state, desiredState: j?.desiredState };
+      return {
+        id: machineId,
+        action: 'status',
+        ok: true,
+        status: r.status,
+        state: j?.state,
+        desiredState: j?.desiredState,
+        runStartedAt: typeof j?.runStartedAt === 'string' ? j.runStartedAt : null,
+        maxRunMinutes: typeof j?.maxRunMinutes === 'number' ? j.maxRunMinutes : undefined,
+        cooldownUntil: typeof j?.cooldownUntil === 'string' ? j.cooldownUntil : null,
+        autoSuspendAfterSeconds: typeof j?.autoSuspendAfterSeconds === 'number' ? j.autoSuspendAfterSeconds : undefined,
+        createdAt: typeof j?.createdAt === 'string' ? j.createdAt : undefined,
+      };
     }
 
     const endpoint =
