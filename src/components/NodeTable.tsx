@@ -342,7 +342,7 @@ export function NodeTable({
       </section>
 
       <div style={{ overflowX: 'auto' }}>
-        <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.88rem' }}>
+        <table style={{ width: '100%', minWidth: '1150px', borderCollapse: 'collapse', fontSize: '0.88rem' }}>
           <thead>
             <tr style={{ borderBottom: '1px solid #27272a', textAlign: 'left', color: '#a1a1aa' }}>
               <th style={{ padding: '0.75rem' }}>Node</th>

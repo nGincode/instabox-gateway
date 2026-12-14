@@ -231,17 +231,31 @@ async function runCron(req: NextRequest): Promise<NextResponse> {
     }
   }
 
-  // Jaring pengaman: kalau tidak ada satu pun yang running (mis. semua kena
-  // max-run/cooldown), coba hidupkan semua yang bisa; node yang cooldown akan
-  // menolak dengan 409 dan dicoba lagi di tick berikutnya.
-  const runningNow = infos.filter((info) => info.ok && info.state === 'running').length;
-  if (runningNow === 0) {
-    const safetyWakes = await Promise.all(
-      offlineTargets.map((t) => act(t.machine, t.info?.state === 'stopped' ? 'start' : 'resume', t.info?.state)),
-    );
-    for (const wake of safetyWakes) {
-      offlineResults.push(wake);
-      if (wake.ok) markSessionReset(wake.id);
+  // Jaring pengaman: jangan sampai semua node mati. Kalau sisa yang running
+  // < 2 (bukan hanya 0), baca ulang state SEGAR — snapshot awal tick bisa
+  // basi karena refresh suspend/resume di atas — lalu bangunkan semua yang
+  // suspended/stopped. Node cooldown menolak 409 dan dicoba tick berikutnya;
+  // itu batas platform, tidak bisa ditimpa kode.
+  let runningNow = infos.filter((info) => info.ok && info.state === 'running').length;
+  if (plan.mode === 'continuous' && runningNow < 2) {
+    const freshInfos = await Promise.all(machines.map((machine) => readMachine(machine)));
+    for (let i = 0; i < machines.length; i += 1) {
+      const fresh = freshInfos[i];
+      if (fresh) infos[i] = fresh;
+    }
+    const freshRunning = freshInfos.filter((info) => info.ok && info.state === 'running').length;
+    runningNow = freshRunning;
+    if (freshRunning < 2) {
+      const freshOffline = machines
+        .map((machine, i) => ({ machine, info: freshInfos[i] }))
+        .filter((t) => t.info?.ok && (t.info.state === 'suspended' || t.info.state === 'stopped'));
+      const safetyWakes = await Promise.all(
+        freshOffline.map((t) => act(t.machine, t.info?.state === 'stopped' ? 'start' : 'resume', t.info?.state)),
+      );
+      for (const wake of safetyWakes) {
+        offlineResults.push(wake);
+        if (wake.ok) markSessionReset(wake.id);
+      }
     }
   }
 
