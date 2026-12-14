@@ -4,6 +4,7 @@ import { getRotationPlan, formatMinutes } from '@/lib/rotation';
 import {
   readUptimeStore,
   readCronLastRun,
+  readCronWriteDiag,
   readTickHistory,
   writeCronLastRun,
   globalConfigId,
@@ -15,7 +16,11 @@ import { analyzeUptime, analyzeWeekly } from '@/lib/uptime-report';
 export const dynamic = 'force-dynamic';
 
 export async function GET(req: NextRequest): Promise<NextResponse> {
-  const [nodes, store] = await Promise.all([checkAllNodesHealth(), readUptimeStore()]);
+  const [nodes, store, writeDiag] = await Promise.all([
+    checkAllNodesHealth(),
+    readUptimeStore(),
+    readCronWriteDiag(),
+  ]);
   let cronLastRun = await readCronLastRun();
 
   // Probe tulis (hanya dengan auth middleware yang sama): tulis balik nilai
@@ -72,6 +77,7 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
       hasTursoAuthToken: Boolean(process.env.TURSO_AUTH_TOKEN),
       hasGlobalConfig: Boolean(process.env.GLOBAL_CONFIG),
       hasCronSecret: Boolean(process.env.CRON_SECRET),
+      writeDiag,
       globalConfigIdPrefix: gcId ? gcId.slice(0, 10) : null,
     },
     analytics,

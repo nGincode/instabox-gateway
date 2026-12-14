@@ -2,8 +2,9 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getWakeTargets } from '@/lib/instabox-control';
 import { getRotationPlan, getNodeAliveMinutes, formatMinutes } from '@/lib/rotation';
 import {
-  readUptimeStore,
+  readUptimeStoreDiag,
   writeCronRunCombined,
+  writeCronWriteDiag,
   appendTickHistory,
   emptyStore,
   type CronLastRun,
@@ -133,7 +134,14 @@ async function runCron(req: NextRequest): Promise<NextResponse> {
   const now = Date.now();
 
   // ==== data uptime persisten (Turso, fallback Global Config) ====
-  const previous = await readUptimeStore();
+  const {
+    store: previous,
+    source: prevSource,
+    tursoError: tursoReadError,
+    tursoStore,
+    gcStore,
+    gcError,
+  } = await readUptimeStoreDiag();
   const store: UptimeStore =
     previous && previous.dayKey === plan.dayKey ? previous : emptyStore(plan.dayKey, plan.mode);
   store.updatedAt = previous?.dayKey === plan.dayKey ? previous.updatedAt : now;
@@ -317,6 +325,11 @@ async function runCron(req: NextRequest): Promise<NextResponse> {
     runningCount: runningNow,
     refreshedMachineId: refreshResults[0]?.id ?? null,
     tickDeltaMinutes: gapMinutes,
+    prevDayKey: previous?.dayKey ?? null,
+    prevUpdatedAt: previous?.updatedAt ?? null,
+    hasPrevious: previous !== null,
+    prevSource,
+    tursoReadError,
     results,
     uptime: uptime.map((u) => ({
       id: u.id,
@@ -334,6 +347,22 @@ async function runCron(req: NextRequest): Promise<NextResponse> {
   // throttle lama (4 jam, era kuota Global Config 250 writes/bulan) dicabut.
   store.updatedAt = now;
   const save: WriteResult = await writeCronRunCombined(store, lastRun);
+
+  // Diagnostik tulis tick ini (best-effort; dibaca /api/status). Tanpa ini,
+  // kegagalan tulis Turso hanya terlihat di response yang tak dilihat siapa pun.
+  await writeCronWriteDiag({
+    at: now,
+    ok: save.ok,
+    error: save.error,
+    attempts: save.attempts,
+    prevSource,
+    prevDayKey: previous?.dayKey ?? null,
+    tursoStoreDayKey: tursoStore?.dayKey ?? null,
+    tursoStoreUpdatedAt: tursoStore?.updatedAt ?? null,
+    gcStoreDayKey: gcStore?.dayKey ?? null,
+    gcStoreUpdatedAt: gcStore?.updatedAt ?? null,
+    gcError,
+  }).catch(() => undefined);
 
   // Riwayat tick append-only untuk analisa mingguan; kegagalan tidak fatal.
   const history: WriteResult = await appendTickHistory(lastRun);

@@ -38,6 +38,12 @@ export interface CronLastRun {
   runningCount: number;
   refreshedMachineId: string | null;
   tickDeltaMinutes: number;
+  /** Diagnostik baca store di awal tick (akar kredit 0 bila prev tak terbaca). */
+  prevDayKey?: string | null;
+  prevUpdatedAt?: number | null;
+  hasPrevious?: boolean;
+  prevSource?: string;
+  tursoReadError?: boolean;
   results: { url: string; ok: boolean; status: number }[];
   uptime: {
     id: string;
@@ -182,8 +188,26 @@ async function tursoSetItems(items: { key: string; value: unknown }[]): Promise<
     return { ok: true, attempts };
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'unknown';
-    attempts.push(`turso/write -> ERR ${msg}`.slice(0, 220));
-    return { ok: false, error: `turso/write: ${msg}`, attempts };
+    attempts.push(`turso/write(batch) -> ERR ${msg}`.slice(0, 220));
+    // Batch gagal — coba per item berurutan (jalur tulis tunggal terbukti
+    // bisa saat batch dua item gagal di instance dingin).
+    try {
+      const now = Date.now();
+      for (const item of items) {
+        await withTursoRetry(() =>
+          client.execute({
+            sql: 'INSERT INTO kv (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at',
+            args: [item.key, JSON.stringify(item.value), now],
+          }),
+        );
+      }
+      attempts.push(`turso/write(sequential) -> ok (${items.map((i) => i.key).join(',')})`);
+      return { ok: true, attempts };
+    } catch (err2) {
+      const msg2 = err2 instanceof Error ? err2.message : 'unknown';
+      attempts.push(`turso/write(sequential) -> ERR ${msg2}`.slice(0, 220));
+      return { ok: false, error: `turso/write: ${msg}; sequential: ${msg2}`, attempts };
+    }
   }
 }
 
@@ -406,28 +430,93 @@ function isValidCronLastRun(value: unknown): value is CronLastRun {
   return typeof value === 'object' && value !== null && typeof (value as CronLastRun).hitAt === 'number';
 }
 
-export async function readUptimeStore(): Promise<UptimeStore | null> {
-  let tursoError = false;
+export interface UptimeStoreDiag {
+  store: UptimeStore | null;
+  source: 'turso' | 'global-config' | 'none';
+  tursoError: boolean;
+  tursoStore: UptimeStore | null;
+  gcStore: UptimeStore | null;
+  gcError: boolean;
+}
+
+export const WRITE_DIAG_KEY = 'cron-write-diag';
+
+export interface CronWriteDiag {
+  at: number;
+  ok: boolean;
+  error?: string;
+  attempts?: string[];
+  prevSource?: string;
+  prevDayKey?: string | null;
+  tursoStoreDayKey?: string | null;
+  tursoStoreUpdatedAt?: number | null;
+  gcStoreDayKey?: string | null;
+  gcStoreUpdatedAt?: number | null;
+  gcError?: boolean;
+}
+
+export async function writeCronWriteDiag(diag: CronWriteDiag): Promise<WriteResult> {
+  return writeKvItems([{ key: WRITE_DIAG_KEY, value: diag, description: 'Diagnostik hasil tulis tick cron' }]);
+}
+
+export async function readCronWriteDiag(): Promise<CronWriteDiag | null> {
   try {
-    const fromTurso = await tursoGet<UptimeStore>(UPTIME_KEY);
-    if (isValidStore(fromTurso)) return fromTurso;
+    const fromTurso = await tursoGet<CronWriteDiag>(WRITE_DIAG_KEY);
+    if (fromTurso && typeof fromTurso.at === 'number') return fromTurso;
   } catch {
-    tursoError = true;
-    // Turso gagal dibaca — jatuh ke Global Config di bawah (tanpa seed-write).
+    // lanjut ke GC
   }
   try {
-    const value = await get<UptimeStore>(UPTIME_KEY);
-    if (!isValidStore(value)) return null;
-    // Seed Turso HANYA bila Turso terjangkau tapi masih kosong (migrasi awal).
-    // Bila read Turso error sesaat, seed-write bisa menimpa data Turso yang
-    // lebih segar dengan data Global Config basi — dilarang.
-    if (!tursoError) {
-      void tursoSetItems([{ key: UPTIME_KEY, value }]).catch(() => undefined);
-    }
-    return value;
+    const value = await get<CronWriteDiag>(WRITE_DIAG_KEY);
+    return value && typeof value.at === 'number' ? value : null;
   } catch {
     return null;
   }
+}
+
+export async function readUptimeStoreDiag(): Promise<UptimeStoreDiag> {
+  let tursoError = false;
+  let fromTurso: UptimeStore | null = null;
+  try {
+    fromTurso = await tursoGet<UptimeStore>(UPTIME_KEY);
+  } catch {
+    tursoError = true;
+  }
+  const tursoValid = isValidStore(fromTurso) ? fromTurso : null;
+
+  let fromGlobal: UptimeStore | null = null;
+  let gcError = false;
+  try {
+    const value = await get<UptimeStore>(UPTIME_KEY);
+    if (isValidStore(value)) fromGlobal = value;
+  } catch {
+    gcError = true;
+    // GC tak terbaca — pakai apa pun yang ada dari Turso.
+  }
+
+  // Terbukti di prod: Turso bisa memegang store basi berhari-hari (seed lama)
+  // sementara store segar ada di Global Config (fallback tulis tick).
+  // Turso-selalu-dulu membuat tick membaca hari lama terus-menerus dan
+  // kredit aliveMinutes selalu 0. Pilih yang updatedAt-nya paling baru.
+  const diag = { tursoStore: tursoValid, gcStore: fromGlobal, gcError };
+  if (tursoValid && fromGlobal) {
+    return fromGlobal.updatedAt > tursoValid.updatedAt
+      ? { store: fromGlobal, source: 'global-config', tursoError, ...diag }
+      : { store: tursoValid, source: 'turso', tursoError, ...diag };
+  }
+  if (tursoValid) return { store: tursoValid, source: 'turso', tursoError, ...diag };
+  if (fromGlobal) {
+    // Seed Turso HANYA bila Turso terjangkau tapi masih kosong (migrasi awal).
+    if (!tursoError) {
+      void tursoSetItems([{ key: UPTIME_KEY, value: fromGlobal }]).catch(() => undefined);
+    }
+    return { store: fromGlobal, source: 'global-config', tursoError, ...diag };
+  }
+  return { store: null, source: 'none', tursoError, ...diag };
+}
+
+export async function readUptimeStore(): Promise<UptimeStore | null> {
+  return (await readUptimeStoreDiag()).store;
 }
 
 /** Baca ringkasan run cron terakhir dari Turso (fallback Global Config + seed). */
